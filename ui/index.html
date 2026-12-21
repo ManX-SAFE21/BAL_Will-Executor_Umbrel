@@ -1071,10 +1071,11 @@
         <div class="tx-legend">
           <div class="tx-legend-title">Transaction states</div>
           <span class="item"><span class="status-badge waiting"><span class="dot"></span>WAITING</span> <span class="desc">locktime not reached yet</span></span>
-          <span class="item"><span class="status-badge waiting"><span class="dot"></span>RETRYING</span> <span class="desc">due, last broadcast rejected: sent again at every block</span></span>
+          <span class="item"><span class="status-badge waiting"><span class="dot"></span>RETRYING</span> <span class="desc">due, last broadcast rejected (e.g. fee too low): sent again at every block for a day, then hourly, then daily</span></span>
           <span class="item"><span class="status-badge mempool"><span class="dot"></span>IN MEMPOOL</span> <span class="desc">broadcast, not yet confirmed</span></span>
           <span class="item"><span class="status-badge confirmed"><span class="dot"></span>CONFIRMED</span> <span class="desc">confirmed on-chain</span></span>
           <span class="item"><span class="status-badge elsewhere"><span class="dot"></span>DONE ELSEWHERE</span> <span class="desc">completed by another executor</span></span>
+          <span class="item"><span class="status-badge failed"><span class="dot"></span>REJECTED</span> <span class="desc">invalid transaction (e.g. bad signature): can never be confirmed, not sent again</span></span>
         </div>
 
         <div class="net-indicator">Network <span class="net-name">—</span></div>
@@ -1339,12 +1340,16 @@ function resolveState(tx) {
   // sends it again at every new block. The detail view shows the reason.
   if (st === 0 && (tx.retrying === true || (tx.push_err && tx.push_err !== '')))
     return { ord: 0, cls: 'waiting', label: 'RETRYING',
-      title: 'Due, but the last broadcast was rejected — sent again at every new block. See details for the reason.' };
+      title: 'Due, but the last broadcast was rejected — sent again at every block for a day, then hourly, then daily. See details for the reason.' };
   if (st === 0) return { ord: 0, cls: 'waiting', label: 'WAITING',
     title: 'Locktime not reached yet — not broadcast' };
   if (st === 1) return c > 0
     ? { ord: 2, cls: 'confirmed', label: 'CONFIRMED (' + c + ')', title: c + ' confirmation(s) on-chain' }
     : { ord: 1, cls: 'mempool', label: 'IN MEMPOOL', title: 'Broadcast — waiting for the first confirmation' };
+  // status 2 + push_err "rejected: ...": invalid by consensus, never sent again.
+  if (st === 2 && (tx.rejected === true || (tx.push_err && tx.push_err.indexOf('rejected:') === 0)))
+    return { ord: 4, cls: 'failed', label: 'REJECTED',
+      title: 'Invalid transaction (e.g. bad signature): it can never be confirmed and is not sent again. See details for the reason.' };
   // status === 2: our transaction did not go through. In this protocol that
   // means another executor completed the transfer first (whether our tx was
   // evicted from the mempool or its inputs were already spent). We only ever
@@ -2222,7 +2227,12 @@ async function showTxDetail(txid) {
       '<div class="detail-row"><span class="detail-key">Locktime</span><span class="detail-val">' + formatLocktime(tx.locktime) + ' <span class="muted">' + (parseInt(tx.locktime,10) < 500000000 ? 'Block Number ' + Number(tx.locktime).toLocaleString() : '(' + esc(tx.locktime) + ')') + '</span></span></div>' +
       '<div class="detail-row"><span class="detail-key">Created</span><span class="detail-val">' + esc(tx.date_creation || '—') + '</span></div>' +
       '<div class="detail-row"><span class="detail-key">Updated</span><span class="detail-val">' + esc(tx.date_update || '—') + '</span></div>';
-    if (tx.status === 2) {
+    if (tx.status === 0 && tx.push_err && tx.retry_next) {
+      const nx = new Date(Number(tx.retry_next) * 1000);
+      const when = nx.getTime() <= Date.now() ? 'at the next block' : nx.toLocaleString();
+      html += '<div class="detail-row"><span class="detail-key">Next attempt</span><span class="detail-val">' + esc(when) + '</span></div>';
+    }
+    if (tx.status === 2 && !(tx.push_err && tx.push_err.indexOf('rejected:') === 0)) {
       html += '<div class="detail-row"><span class="detail-key">&nbsp;</span>' +
         '<span class="detail-val" style="color:var(--neutral);font-size:11px;">' +
         'Our transaction did not go through, so another executor most likely completed this transfer first ' +

@@ -6,6 +6,26 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- **0.3.2-umbrel.9 — no endless re-sending of a rejected will.** In umbrel.8 a will whose
+  broadcast is rejected was sent again at every block for as long as its coins stay unspent —
+  forever for one that can never be accepted (fee below the relay minimum, bad signature).
+  Now:
+  - **Backoff** for every retry (fee too low, mempool full, conflict, node down, non-standard,
+    and a tx that keeps falling out of the mempool): every block during the first day of
+    rejections, then hourly up to a week, then once a day. Never given up — fees can drop
+    years later. New columns `retry_since` / `retry_next` (unix s), added on startup by both
+    binaries; the pusher selects only rows whose `retry_next` has passed. `retry_since` is
+    cleared at the first confirmation, not at acceptance, so a tx that is accepted and evicted
+    over and over still backs off.
+  - **REJECTED** for consensus-invalid transactions only (`mandatory-`/`block-script-verify-flag-failed`,
+    `bad-txns-in-belowout` and the other `bad-txns-*` consensus checks, `TX decode failed`):
+    status 2 with `push_err` starting `rejected:`, never sent again. Policy reasons
+    (`non-mandatory-`/`mempool-script-verify-flag`, fees, dust, non-final, coinbase maturity)
+    stay retryable. Spent coins still mean "done elsewhere".
+  - `sendrawtransaction` is called with `maxfeerate = 0`: the node's default cap
+    (0.10 BTC/kvB) would otherwise refuse, forever, a will that pays a very high fee.
+  - API: `/txlist` returns `rejected`, `/txdetail` returns `retry_next`. Dashboard: REJECTED
+    state, "Next attempt" in the detail, legend updated.
 - **0.3.2-umbrel.8 — the pusher retries instead of giving up.** A due transaction whose broadcast
   was rejected (e.g. `mempool min fee not met` on a busy network, or the node briefly down) was
   marked failed (status 2) at the first attempt and never sent again. Now, after a rejection, the

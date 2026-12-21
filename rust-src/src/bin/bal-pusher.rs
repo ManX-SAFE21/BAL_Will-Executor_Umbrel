@@ -61,6 +61,111 @@ enum PushOutcome {
     /// It can never be confirmed: another copy or an invalidation spent its
     /// coins. Status 2, as upstream ("done elsewhere").
     Final,
+    /// The transaction itself is invalid by consensus (bad signature, outputs
+    /// larger than inputs, ...): no fee level, no waiting and no other node
+    /// will ever accept it. Status 2 with push_err "rejected: ...", shown as
+    /// REJECTED on the dashboard, never sent again.
+    Invalid,
+}
+
+/// Rejection reasons that are CONSENSUS failures of the transaction itself.
+/// Only these stop the retries: every policy reason (fee too low, mempool
+/// full, non-standard, conflicts) can change with time, node version or
+/// network conditions, so those are retried with the backoff below.
+/// Script failures: "mandatory-script-verify-flag-failed" (Core <= 29) and
+/// "block-script-verify-flag-failed" (Core >= 30); the "non-mandatory-" and
+/// "mempool-" variants are policy and are NOT listed.
+const CONSENSUS_INVALID: &[&str] = &[
+    "block-script-verify-flag-failed",
+    "bad-txns-in-belowout",
+    "bad-txns-vin-empty",
+    "bad-txns-vout-empty",
+    "bad-txns-vout-negative",
+    "bad-txns-vout-toolarge",
+    "bad-txns-txouttotal-toolarge",
+    "bad-txns-inputs-duplicate",
+    "bad-txns-oversize",
+    "bad-txns-inputvalues-outofrange",
+    "bad-txns-fee-outofrange",
+    "tx decode failed",
+];
+
+fn is_consensus_invalid(lower_err: &str) -> bool {
+    if lower_err.contains("mandatory-script-verify-flag-failed")
+        && !lower_err.contains("non-mandatory-script-verify-flag")
+    {
+        return true;
+    }
+    CONSENSUS_INVALID.iter().any(|m| lower_err.contains(m))
+}
+
+// ---- Backoff ----
+// A transaction rejected for a reason that may go away (fee too low for the
+// current mempool, node down, conflict) is retried at every block during the
+// first day, every hour during the first week, then once a day, for as long
+// as its coins stay unspent. Never given up: fees can drop years later.
+// `retry_since` (unix seconds) is the start of the current streak of
+// rejections, `retry_next` the earliest time of the next attempt; both are
+// cleared when the node accepts the transaction.
+const RETRY_EVERY_BLOCK_FOR: i64 = 86_400; // 1 day
+const RETRY_HOURLY_FOR: i64 = 7 * 86_400; // up to 1 week
+const RETRY_HOURLY: i64 = 3_600;
+const RETRY_DAILY: i64 = 86_400;
+
+/// Seconds to wait before the next attempt, given how long the transaction
+/// has been rejected so far. Reference for the SQL in `retry_update_sql`
+/// (the test `backoff_sql_matches_retry_delay` checks they agree).
+#[cfg_attr(not(test), allow(dead_code))]
+fn retry_delay(rejected_for: i64) -> i64 {
+    if rejected_for < RETRY_EVERY_BLOCK_FOR {
+        0
+    } else if rejected_for < RETRY_HOURLY_FOR {
+        RETRY_HOURLY
+    } else {
+        RETRY_DAILY
+    }
+}
+
+/// SQL that records one more rejection: starts the streak if needed and
+/// schedules the next attempt with `retry_delay`. Bind: ?1 = push_err,
+/// ?2 = txid. `now` is an integer produced here, not user input.
+fn retry_update_sql(now: i64, extra_set: &str) -> String {
+    format!(
+        "UPDATE tbl_tx SET {extra}push_err = ?1, date_update = CURRENT_TIMESTAMP, \
+         retry_since = COALESCE(retry_since, {now}), \
+         retry_next = {now} + CASE \
+           WHEN {now} - COALESCE(retry_since, {now}) < {d1} THEN 0 \
+           WHEN {now} - COALESCE(retry_since, {now}) < {d7} THEN {h} \
+           ELSE {d} END \
+         WHERE txid = ?2",
+        extra = extra_set,
+        now = now,
+        d1 = RETRY_EVERY_BLOCK_FOR,
+        d7 = RETRY_HOURLY_FOR,
+        h = RETRY_HOURLY,
+        d = RETRY_DAILY,
+    )
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+/// sendrawtransaction with maxfeerate = 0: the fee was chosen by whoever made
+/// the will, and the node's default safety cap (0.10 BTC/kvB) would otherwise
+/// reject a will that pays a very high fee, forever.
+fn send_tx(rpc: &Client, tx_hex: &str) -> Result<serde_json::Value, Error> {
+    rpc.call::<serde_json::Value>("sendrawtransaction", &[json!(tx_hex), json!(0)])
+}
+
+/// Add the retry columns if this database does not have them yet (the
+/// pusher may start before bal-server has migrated the schema).
+fn ensure_retry_columns(db: &Connection) {
+    let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN retry_since INTEGER");
+    let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN retry_next INTEGER");
 }
 
 /// Decide the outcome of a REJECTED broadcast.
@@ -78,6 +183,11 @@ fn decide_push_outcome(err_text: &str, inputs: InputsState) -> PushOutcome {
         || lower.contains("transaction outputs already in utxo set")
     {
         return PushOutcome::Sent;
+    }
+    // Spent coins first: "done elsewhere" is the more accurate story even if
+    // the text also matches an invalidity.
+    if inputs != InputsState::SomeSpent && is_consensus_invalid(&lower) {
+        return PushOutcome::Invalid;
     }
     match inputs {
         InputsState::SomeSpent => PushOutcome::Final,
@@ -341,12 +451,14 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                 }
             };
             info!("db open {}", &cfg.db_file);
+            ensure_retry_columns(&db);
+            let now = unix_now();
 
             // UMBREL: guard `AND tx IS NOT NULL AND tx != ''`. A row with no raw
             // tx can never be broadcast, and upstream reads `tx` with the panicking
             // `row.read::<&str>` — a NULL/empty value (e.g. a leftover placeholder
             // row with locktime=0, which is always "mature") crash-loops the pusher.
-            let sqlquery = "SELECT  * FROM tbl_tx WHERE network = :network AND status = :status AND tx IS NOT NULL AND tx != '' AND ( locktime < :bestblock_height  OR locktime > :locktime_threshold AND locktime < :bestblock_time);";
+            let sqlquery = "SELECT  * FROM tbl_tx WHERE network = :network AND status = :status AND tx IS NOT NULL AND tx != '' AND (retry_next IS NULL OR retry_next <= :now) AND ( locktime < :bestblock_height  OR locktime > :locktime_threshold AND locktime < :bestblock_time);";
             let query_tx = match db.prepare(sqlquery) {
                 Ok(q) => q.into_iter(),
                 Err(e) => {
@@ -372,6 +484,7 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                     (":bestblock_height", (bcinfo.blocks as i64).into()),
                     (":network", network_params.db_field.clone().into()),
                     (":status", 0.into()),
+                    (":now", now.into()),
                 ][..],
             ) {
                 Ok(bound) => bound,
@@ -391,7 +504,7 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                 let txid = row.read::<&str, _>("txid");
                 let locktime = row.read::<i64, _>("locktime");
                 info!("to be pushed: {}: {}", txid, locktime);
-                match rpc.send_raw_transaction(tx) {
+                match send_tx(&rpc, tx) {
                     Ok(o) => {
                         info!("tx: {} pusshata PUSHED\n{}", txid, o);
                         pushed_txs.push(txid.to_string());
@@ -406,10 +519,20 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                             }
                             PushOutcome::Retry => {
                                 warn!(
-                                    "tx {} rejected ({}), inputs {:?}: retrying at the next block",
+                                    "tx {} rejected ({}), inputs {:?}: will retry (backoff)",
                                     txid, err_text, state
                                 );
                                 retry_txs.insert(txid.to_string(), err_text);
+                            }
+                            PushOutcome::Invalid => {
+                                warn!(
+                                    "tx {} is invalid and can never be confirmed: {} — not sent again",
+                                    txid, err_text
+                                );
+                                invalid_txs.insert(
+                                    txid.to_string(),
+                                    format!("rejected: invalid transaction, it can never be confirmed ({})", err_text),
+                                );
                             }
                             PushOutcome::Final => {
                                 warn!("Error: {}\n{}", err_text, txid);
@@ -421,7 +544,9 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
             }
 
             for txid in &pushed_txs {
-                let sql = "UPDATE tbl_tx SET status = 1, push_err = NULL WHERE txid = ?";
+                // retry_since is kept until the tx confirms: if it keeps
+                // falling out of the mempool, the backoff keeps growing.
+                let sql = "UPDATE tbl_tx SET status = 1, push_err = NULL, retry_next = NULL WHERE txid = ?";
                 match db.prepare(sql) {
                     Ok(mut stmt) => {
                         if let Err(e) = stmt.bind((1, Value::String(txid.clone()))) {
@@ -436,16 +561,13 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                 }
             }
             for (txid, txerr) in &retry_txs {
-                // Status stays 0 (waiting): the next block selects it again.
-                // push_err keeps the last reason for the dashboard.
-                update_tx(
-                    &db,
-                    "UPDATE tbl_tx SET push_err = ?, date_update = CURRENT_TIMESTAMP WHERE txid = ? AND status = 0",
-                    &[txerr, txid],
-                );
+                // Status stays 0 (waiting); retry_next says when it is selected
+                // again. push_err keeps the last reason for the dashboard.
+                let sql = retry_update_sql(now, "") + " AND status = 0";
+                update_tx(&db, &sql, &[txerr, txid]);
             }
             for (txid, txerr) in &invalid_txs {
-                let sql = "UPDATE tbl_tx SET status = 2, push_err = ? WHERE txid = ?";
+                let sql = "UPDATE tbl_tx SET status = 2, push_err = ?, retry_next = NULL WHERE txid = ?";
                 match db.prepare(sql) {
                     Ok(mut stmt) => {
                         if let Err(e) = stmt.bind((1, Value::String(txerr.clone()))) {
@@ -492,7 +614,7 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                     Ok(rawinfo) => {
                         let confs = rawinfo.confirmations.unwrap_or(0) as i64;
                         if let Ok(mut s) =
-                            db.prepare("UPDATE tbl_tx SET confirmations = ? WHERE txid = ?")
+                            db.prepare("UPDATE tbl_tx SET confirmations = ?1, retry_since = CASE WHEN ?1 > 0 THEN NULL ELSE retry_since END WHERE txid = ?2")
                         {
                             let _ = s.bind((1, Value::Integer(confs)));
                             let _ = s.bind((2, Value::String(txid_str.clone())));
@@ -513,10 +635,14 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                                         "tx {} dropped from the mempool, inputs unspent: sending it again",
                                         txid_str
                                     );
+                                    // Same backoff as a rejection: a tx that
+                                    // keeps falling out of the mempool is not
+                                    // re-sent at every block forever.
+                                    let sql = retry_update_sql(now, "status = 0, confirmations = 0, ");
                                     update_tx(
                                         &db,
-                                        "UPDATE tbl_tx SET status = 0, confirmations = 0, push_err = 'dropped from the mempool, coins still unspent: sending it again', date_update = CURRENT_TIMESTAMP WHERE txid = ?",
-                                        &[txid_str],
+                                        &sql,
+                                        &["dropped from the mempool, coins still unspent: sending it again", txid_str],
                                     );
                                 }
                                 InputsState::SomeSpent => {
@@ -942,6 +1068,71 @@ mod retry_tests {
             assert_eq!(decide_push_outcome(msg, InputsState::SomeSpent), PushOutcome::Sent, "{msg}");
             assert_eq!(decide_push_outcome(msg, InputsState::AllUnspent), PushOutcome::Sent, "{msg}");
         }
+    }
+
+    #[test]
+    fn consensus_invalid_is_rejected_for_good() {
+        for msg in [
+            "RpcError { code: -26, message: \"mandatory-script-verify-flag-failed (Signature must be zero for failed CHECK(MULTI)SIG operation)\", data: None }",
+            "RpcError { code: -26, message: \"block-script-verify-flag-failed (Invalid Schnorr signature)\", data: None }",
+            "RpcError { code: -26, message: \"bad-txns-in-belowout, value in (0.001) < value out (0.002)\", data: None }",
+            "RpcError { code: -22, message: \"TX decode failed\", data: None }",
+        ] {
+            assert_eq!(decide_push_outcome(msg, InputsState::AllUnspent), PushOutcome::Invalid, "{msg}");
+            assert_eq!(decide_push_outcome(msg, InputsState::Unknown), PushOutcome::Invalid, "{msg}");
+            // Spent coins: done elsewhere wins.
+            assert_eq!(decide_push_outcome(msg, InputsState::SomeSpent), PushOutcome::Final, "{msg}");
+        }
+    }
+
+    #[test]
+    fn policy_rejections_are_retried_not_rejected() {
+        for msg in [
+            "RpcError { code: -26, message: \"non-mandatory-script-verify-flag (Witness program hash mismatch)\", data: None }",
+            "RpcError { code: -26, message: \"mempool-script-verify-flag-failed (...)\", data: None }",
+            "RpcError { code: -26, message: \"min relay fee not met, 0 < 110\", data: None }",
+            "RpcError { code: -26, message: \"dust\", data: None }",
+            "RpcError { code: -26, message: \"non-final\", data: None }",
+            "RpcError { code: -26, message: \"bad-txns-premature-spend-of-coinbase\", data: None }",
+            "RpcError { code: -26, message: \"too-long-mempool-chain\", data: None }",
+        ] {
+            assert_eq!(decide_push_outcome(msg, InputsState::AllUnspent), PushOutcome::Retry, "{msg}");
+        }
+    }
+
+    #[test]
+    fn backoff_schedule() {
+        assert_eq!(retry_delay(0), 0);
+        assert_eq!(retry_delay(86_399), 0);
+        assert_eq!(retry_delay(86_400), 3_600);
+        assert_eq!(retry_delay(7 * 86_400 - 1), 3_600);
+        assert_eq!(retry_delay(7 * 86_400), 86_400);
+        assert_eq!(retry_delay(10 * 365 * 86_400), 86_400);
+    }
+
+    /// The SQL backoff must follow retry_delay, on a real SQLite table.
+    #[test]
+    fn backoff_sql_matches_retry_delay() {
+        let db = sqlite::open(":memory:").unwrap();
+        db.execute("CREATE TABLE tbl_tx (txid, status INTEGER, confirmations INTEGER, push_err, date_update, retry_since INTEGER, retry_next INTEGER)").unwrap();
+        db.execute("INSERT INTO tbl_tx VALUES ('a', 0, 0, NULL, NULL, NULL, NULL)").unwrap();
+        let read = |db: &Connection| {
+            let mut s = db.prepare("SELECT retry_since, retry_next, push_err FROM tbl_tx WHERE txid = 'a'").unwrap();
+            assert_eq!(s.next().unwrap(), sqlite::State::Row);
+            (s.read::<i64, _>(0).unwrap(), s.read::<i64, _>(1).unwrap(), s.read::<String, _>(2).unwrap())
+        };
+        let t0 = 1_800_000_000;
+        // First rejection: streak starts, retried at the next block.
+        update_tx(&db, &(retry_update_sql(t0, "") + " AND status = 0"), &["fee", "a"]);
+        assert_eq!(read(&db), (t0, t0, "fee".to_string()));
+        // Two days later: hourly.
+        let t = t0 + 2 * 86_400;
+        update_tx(&db, &retry_update_sql(t, ""), &["fee", "a"]);
+        assert_eq!(read(&db), (t0, t + 3_600, "fee".to_string()));
+        // Ten days later: daily; the streak start never moves.
+        let t = t0 + 10 * 86_400;
+        update_tx(&db, &retry_update_sql(t, "status = 0, confirmations = 0, "), &["dropped", "a"]);
+        assert_eq!(read(&db), (t0, t + 86_400, "dropped".to_string()));
     }
 
     #[test]

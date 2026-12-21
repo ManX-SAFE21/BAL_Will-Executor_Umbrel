@@ -104,6 +104,9 @@ pub struct TxListEntry {
     /// UMBREL retry: waiting (status 0) after a rejected broadcast; the
     /// pusher sends it again at every block (push_err holds the reason).
     pub retrying: bool,
+    /// UMBREL retry: status 2 because the transaction is invalid by consensus
+    /// (push_err starts with "rejected:"); never sent again.
+    pub rejected: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -143,6 +146,9 @@ pub struct TxDetailResponse {
     pub inputs: Vec<InputEntry>,
     pub outputs: Vec<OutputEntry>,
     pub confirmations: i64,
+    /// UMBREL retry: earliest time (unix seconds) of the next broadcast
+    /// attempt of a rejected transaction; None when not retrying.
+    pub retry_next: Option<i64>,
 }
 
 // ---------------------------------------------------------------------------
@@ -283,7 +289,8 @@ async fn txlist(req: HttpRequest) -> impl Responder {
 
     let select_sql = format!(
         "SELECT txid, network, our_fees, our_address, status, locktime, date_creation, confirmations, \
-         (status = 0 AND push_err IS NOT NULL AND push_err != '') AS retrying \
+         (status = 0 AND push_err IS NOT NULL AND push_err != '') AS retrying, \
+         (status = 2 AND push_err LIKE 'rejected:%') AS rejected \
          FROM tbl_tx WHERE {} ORDER BY {} {} LIMIT ? OFFSET ?",
         where_sql, order_expr, dir
     );
@@ -307,6 +314,7 @@ async fn txlist(req: HttpRequest) -> impl Responder {
                 date_creation: stmt.read::<String, _>("date_creation").unwrap_or_default(),
                 confirmations: stmt.read::<i64, _>("confirmations").unwrap_or(0),
                 retrying: stmt.read::<i64, _>("retrying").unwrap_or(0) != 0,
+                rejected: stmt.read::<i64, _>("rejected").unwrap_or(0) != 0,
             });
         }
     }
@@ -364,6 +372,7 @@ async fn txdetail(req: HttpRequest) -> impl Responder {
         inputs: vec![],
         outputs: vec![],
         confirmations: 0,
+        retry_next: None,
     };
 
     if let Ok(State::Row) = stmt.next() {
@@ -379,6 +388,7 @@ async fn txdetail(req: HttpRequest) -> impl Responder {
         data.push_err = stmt.read::<String, _>("push_err").ok();
         data.network_fees = stmt.read::<String, _>("network_fees").unwrap_or_default();
         data.confirmations = stmt.read::<i64, _>("confirmations").unwrap_or(0);
+        data.retry_next = stmt.read::<Option<i64>, _>("retry_next").ok().flatten();
 
         let bitcoin_network = net_from_str(&data.network);
 
@@ -602,6 +612,45 @@ fn db_has_our_tables(path: &str) -> bool {
     matches!(stmt.next(), Ok(State::Row)) && stmt.read::<i64, _>("n").unwrap_or(0) == 3
 }
 
+/// Column names of `schema.table` (schema "main" or "bak"), in table order.
+fn table_columns(db: &sqlite::Connection, schema: &str, table: &str) -> Result<Vec<String>, String> {
+    // Both names are fixed strings from merge_from_db, never user input.
+    let mut stmt = db
+        .prepare(format!("PRAGMA {}.table_info({})", schema, table))
+        .map_err(|e| e.to_string())?;
+    let mut cols = Vec::new();
+    while let Ok(State::Row) = stmt.next() {
+        cols.push(stmt.read::<String, _>("name").map_err(|e| e.to_string())?);
+    }
+    Ok(cols)
+}
+
+/// `INSERT OR IGNORE INTO t(cols) SELECT cols FROM bak.t` over the columns
+/// both databases share. Column names come from an uploaded file, so only
+/// plain identifiers are accepted, and they are quoted.
+fn merge_sql(db: &sqlite::Connection, table: &str) -> Result<String, String> {
+    let ours = table_columns(db, "main", table)?;
+    let theirs = table_columns(db, "bak", table)?;
+    if theirs.is_empty() {
+        return Err(format!("{} missing in the backup", table));
+    }
+    let common: Vec<String> = ours
+        .into_iter()
+        .filter(|c| theirs.iter().any(|t| t.eq_ignore_ascii_case(c)))
+        .filter(|c| !c.is_empty() && c.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+        .map(|c| format!("\"{}\"", c))
+        .collect();
+    if common.is_empty() {
+        return Err(format!("{}: no common columns", table));
+    }
+    let cols = common.join(",");
+    Ok(format!(
+        "INSERT OR IGNORE INTO main.{t}({c}) SELECT {c} FROM bak.{t}",
+        t = table,
+        c = cols
+    ))
+}
+
 /// Merge all rows from a server-local SQLite file at `src` into the live db
 /// (INSERT OR IGNORE, then recompute stats). Shared by /merge and /restore.
 ///
@@ -643,12 +692,16 @@ fn merge_from_db(src: &str) -> HttpResponse {
         Err(e) => return fail(&db, "attach-prepare", e.to_string()),
     }
 
-    // Required: validated to exist before we got here.
-    for (step, sql) in [
-        ("tbl_tx", "INSERT OR IGNORE INTO tbl_tx SELECT * FROM bak.tbl_tx"),
-        ("tbl_inp", "INSERT OR IGNORE INTO tbl_inp SELECT * FROM bak.tbl_inp"),
-        ("tbl_out", "INSERT OR IGNORE INTO tbl_out SELECT * FROM bak.tbl_out"),
-    ] {
+    // Required: validated to exist before we got here. Columns are copied BY
+    // NAME (those both databases have): `SELECT *` needs the same columns in
+    // the same order, so every backup taken before a column was added (e.g.
+    // retry_since/retry_next in umbrel.9) would fail to restore. Columns the
+    // backup lacks take their default (NULL, or 0 for confirmations).
+    for step in ["tbl_tx", "tbl_inp", "tbl_out"] {
+        let sql = match merge_sql(&db, step) {
+            Ok(s) => s,
+            Err(e) => return fail(&db, step, e),
+        };
         if let Err(e) = db.execute(sql) {
             return fail(&db, step, e.to_string());
         }
@@ -657,13 +710,14 @@ fn merge_from_db(src: &str) -> HttpResponse {
     // Optional: older backups legitimately lack these, so a failure here is
     // reported but must not abort an otherwise good merge.
     let mut skipped: Vec<&str> = Vec::new();
-    for (name, sql) in [
-        ("tbl_xpub", "INSERT OR IGNORE INTO tbl_xpub(network,xpub) SELECT network,xpub FROM bak.tbl_xpub"),
-        ("tbl_address", "INSERT OR IGNORE INTO tbl_address SELECT * FROM bak.tbl_address"),
-    ] {
-        if db.execute(sql).is_err() {
-            skipped.push(name);
-        }
+    if db
+        .execute("INSERT OR IGNORE INTO tbl_xpub(network,xpub) SELECT network,xpub FROM bak.tbl_xpub")
+        .is_err()
+    {
+        skipped.push("tbl_xpub");
+    }
+    if merge_sql(&db, "tbl_address").and_then(|s| db.execute(s).map_err(|e| e.to_string())).is_err() {
+        skipped.push("tbl_address");
     }
 
     // Stats are derived: deleting them is only safe if the rebuild succeeds.
@@ -1204,5 +1258,38 @@ mod backup_tests {
         assert!(bdir.join("bal-20260702.db").exists());
         assert!(bdir.join("bal-20261103.db").exists());
         assert!(bdir.join("bal-backup-20260101.db").exists());
+    }
+
+    /// A backup taken before the retry columns existed (and before
+    /// confirmations) must still merge into a database that has them.
+    #[test]
+    fn merge_backup_with_older_schema() {
+        let dir = temp_dir("merge-schema");
+        let old = dir.join("old.db").to_string_lossy().into_owned();
+        {
+            let o = sqlite::open(&old).unwrap();
+            o.execute("CREATE TABLE tbl_tx (txid PRIMARY KEY, date_creation TIMESTAMP DEFAULT CURRENT_TIMESTAMP, date_update TIMESTAMP DEFAULT CURRENT_TIMESTAMP, wtxid, ntxid, tx, locktime integer, network, network_fees, reqid, our_fees, our_address, status integer DEFAULT 0, push_err TEXT);
+                       INSERT INTO tbl_tx(txid, tx, locktime, network, our_fees, status) VALUES ('aa', '0200', 900000, 'bitcoin', '1000', 0);")
+                .unwrap();
+        }
+        let live = dir.join("bal.db").to_string_lossy().into_owned();
+        let db = open_db(&live).unwrap();
+        crate::db::create_database(&db);
+        db.execute(format!("ATTACH DATABASE '{}' AS bak", old.replace('\'', "''"))).unwrap();
+
+        let sql = merge_sql(&db, "tbl_tx").unwrap();
+        assert!(!sql.contains("retry_next"), "{sql}");
+        db.execute(&sql).unwrap();
+
+        let mut st = db
+            .prepare("SELECT our_fees, confirmations, retry_since, retry_next FROM tbl_tx WHERE txid = 'aa'")
+            .unwrap();
+        assert_eq!(st.next().unwrap(), State::Row);
+        assert_eq!(st.read::<String, _>(0).unwrap(), "1000");
+        assert_eq!(st.read::<i64, _>(1).unwrap(), 0);
+        assert_eq!(st.read::<Option<i64>, _>(2).unwrap(), None);
+        assert_eq!(st.read::<Option<i64>, _>(3).unwrap(), None);
+        // A table the backup does not have is an error, not an empty merge.
+        assert!(merge_sql(&db, "tbl_nope").is_err());
     }
 }

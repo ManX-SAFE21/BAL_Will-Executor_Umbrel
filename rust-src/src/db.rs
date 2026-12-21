@@ -151,6 +151,10 @@ pub fn create_database(db: &Connection) {
     // (WAITING / IN MEMPOOL / CONFIRMED / DONE ELSEWHERE). Written by bal-pusher,
     // read by umbrel_api. Silently no-ops if the column already exists.
     let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN confirmations INTEGER NOT NULL DEFAULT 0");
+    // UMBREL retry backoff (see bal-pusher.rs): start of the current streak of
+    // rejected broadcasts and earliest time of the next attempt, unix seconds.
+    let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN retry_since INTEGER");
+    let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN retry_next INTEGER");
 
     let _ = db.execute("CREATE TABLE IF NOT EXISTS tbl_inp(id, txid, in_txid, in_vout);");
     let _ = db.execute("CREATE UNIQUE INDEX ON tbl_inp(txid,in_txid,in_vout);");

@@ -298,7 +298,11 @@ The Umbrel Bitcoin app stays on `chain=main`, so testnet4 has its own stack serv
 
 - Two locktime modes (Bitcoin consensus): `< 500_000_000` = block height, `>=` = unix MTP.
 - `tbl_tx.status`: 0=waiting, 1=sent(broadcast), 2=failed. `confirmations`: -1 = evicted from
-  mempool. The dashboard collapses these into one **State**: WAITING / IN MEMPOOL / CONFIRMED /
+  mempool. A rejected broadcast with unspent coins stays 0 with `push_err` set (RETRYING),
+  retried with backoff via `retry_since`/`retry_next` (every block for 1 day, hourly to 1 week,
+  then daily, never given up). Status 2 with `push_err` starting `rejected:` = consensus-invalid,
+  shown as REJECTED, never retried. A retry loop must always have a backoff and a stop for the
+  never-valid case: the executor runs for years. The dashboard collapses these into one **State**: WAITING / IN MEMPOOL / CONFIRMED /
   DONE ELSEWHERE (every status=2 — live data shows they are all "won by a competing executor",
   not genuine rejections). Logic lives in `resolveState()` in `ui/index.html`.
 - SQLite is shared between server and pusher: always open it via `open_db` (WAL + busy_timeout).
@@ -328,8 +332,9 @@ possible; everything Umbrel-specific lives in ONE new file plus a handful of mar
 | `src/umbrel_api.rs` | entire file — all dashboard endpoints | (new file) |
 | `src/lib.rs` | `#[cfg(feature="server")] pub mod umbrel_api;` | comment above it |
 | `src/bin/bal-server.rs` | `.configure(bal_server::umbrel_api::configure)` in `main()` | `UMBREL packaging layer` |
-| `src/db.rs` | `ALTER TABLE tbl_tx ADD COLUMN confirmations …` | `UMBREL:` |
+| `src/db.rs` | `ALTER TABLE tbl_tx ADD COLUMN confirmations / retry_since / retry_next …` | `UMBREL` |
 | `src/bin/bal-pusher.rs` | confirmation-tracking block in `main_result()` | `===== UMBREL confirmation tracking =====` |
+| `src/bin/bal-pusher.rs` | retry rules (outcome, consensus-invalid list, backoff, `send_tx` with maxfeerate 0) + their use in the push loop | `===== UMBREL retry …` |
 | `Cargo.toml` | `version = "<upstream>-umbrel.<build>"` | — |
 
 Nothing else in `src/` diverges. The UI (`ui/`) and packaging (`docker/`, `scripts/`,
