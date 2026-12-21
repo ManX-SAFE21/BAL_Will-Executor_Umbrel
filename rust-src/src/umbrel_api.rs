@@ -101,6 +101,9 @@ pub struct TxListEntry {
     pub locktime: i64,
     pub date_creation: String,
     pub confirmations: i64,
+    /// UMBREL retry: waiting (status 0) after a rejected broadcast; the
+    /// pusher sends it again at every block (push_err holds the reason).
+    pub retrying: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -279,7 +282,8 @@ async fn txlist(req: HttpRequest) -> impl Responder {
     }
 
     let select_sql = format!(
-        "SELECT txid, network, our_fees, our_address, status, locktime, date_creation, confirmations \
+        "SELECT txid, network, our_fees, our_address, status, locktime, date_creation, confirmations, \
+         (status = 0 AND push_err IS NOT NULL AND push_err != '') AS retrying \
          FROM tbl_tx WHERE {} ORDER BY {} {} LIMIT ? OFFSET ?",
         where_sql, order_expr, dir
     );
@@ -302,6 +306,7 @@ async fn txlist(req: HttpRequest) -> impl Responder {
                 locktime: stmt.read::<i64, _>("locktime").unwrap_or(0),
                 date_creation: stmt.read::<String, _>("date_creation").unwrap_or_default(),
                 confirmations: stmt.read::<i64, _>("confirmations").unwrap_or(0),
+                retrying: stmt.read::<i64, _>("retrying").unwrap_or(0) != 0,
             });
         }
     }

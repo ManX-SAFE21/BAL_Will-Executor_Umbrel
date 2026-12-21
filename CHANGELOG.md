@@ -6,6 +6,15 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## [Unreleased]
 
 ### Fixed
+- **0.3.2-umbrel.8 — the pusher retries instead of giving up.** A due transaction whose broadcast
+  was rejected (e.g. `mempool min fee not met` on a busy network, or the node briefly down) was
+  marked failed (status 2) at the first attempt and never sent again. Now, after a rejection, the
+  pusher asks the node whether the transaction's coins are still unspent (`gettxout`, mempool
+  ignored): if they are, it stays waiting (status 0, reason in `push_err`) and is sent again at
+  every block; only spent coins mean "done elsewhere" (status 2). "Already known" answers count as
+  sent. A broadcast tx dropped from the mempool with its coins unspent goes back to waiting instead
+  of "done elsewhere". On success `push_err` is cleared. Dashboard: new RETRYING state
+  (`/api/txlist` returns `retrying`). No schema change. Tested on regtest (Bitcoin Core 32.1).
 - **Automatic database backups work again.** The weekly backup lived in `bal-pusher.rs` and was
   lost in the Actix 0.3.2 upgrade (`00c1947`), while the dashboard kept promising it; before that
   it only ran if the pusher happened to start on a Sunday. It now lives in the Umbrel layer
