@@ -28,6 +28,98 @@ use url::Url;
 // BIP-65: locktime values below this are block heights, at or above are UNIX
 // timestamps. (Ported from upstream fix f106bee — was erroneously 5_000_000.)
 const LOCKTIME_THRESHOLD: i64 = 500_000_000;
+
+// ===== UMBREL retry instead of giving up =====
+// Upstream marks a transaction as failed (status 2) after the FIRST rejected
+// broadcast and never tries again. A will that was rejected only because the
+// network was busy at that moment ("mempool min fee not met"), or because the
+// node was briefly unreachable, was then lost for this executor even if the
+// network emptied an hour later. The rule below never reads the error text of
+// a rejection (it changes between Bitcoin Core versions): it asks the node
+// whether the coins of the transaction are still unspent in the chain. While
+// they are, the transaction can still be confirmed one day, so it stays
+// waiting (status 0) and is sent again at every new block.
+
+/// What the node says about the inputs of a transaction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InputsState {
+    /// Every input is an unspent output in the chain (mempool ignored).
+    AllUnspent,
+    /// At least one input is spent in a block, or never existed.
+    SomeSpent,
+    /// The node could not be asked (RPC error, unparsable transaction).
+    Unknown,
+}
+
+/// What to do with a transaction after a broadcast attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PushOutcome {
+    /// The node has it (accepted now, or already in its mempool or chain).
+    Sent,
+    /// Keep it waiting (status 0) and send it again at the next block.
+    Retry,
+    /// It can never be confirmed: another copy or an invalidation spent its
+    /// coins. Status 2, as upstream ("done elsewhere").
+    Final,
+}
+
+/// Decide the outcome of a REJECTED broadcast.
+///
+/// `err_text` is only used to recognise "the node already has this very
+/// transaction", which is a success; every other case is decided by the
+/// coins: unspent -> retry, spent -> final. When the coins cannot be checked
+/// the transaction is retried: giving up on a will is the one thing an
+/// executor must not do by mistake.
+fn decide_push_outcome(err_text: &str, inputs: InputsState) -> PushOutcome {
+    let lower = err_text.to_ascii_lowercase();
+    if lower.contains("txn-already-in-mempool")
+        || lower.contains("txn-already-known")
+        || lower.contains("transaction already in block chain")
+        || lower.contains("transaction outputs already in utxo set")
+    {
+        return PushOutcome::Sent;
+    }
+    match inputs {
+        InputsState::SomeSpent => PushOutcome::Final,
+        InputsState::AllUnspent | InputsState::Unknown => PushOutcome::Retry,
+    }
+}
+
+/// Ask the node whether every input of the raw transaction `tx_hex` is still
+/// an unspent output in the chain (the mempool is ignored on purpose: a
+/// conflicting copy still waiting in the mempool may be dropped later).
+fn inputs_state(rpc: &Client, tx_hex: &str) -> InputsState {
+    let tx: bitcoin::Transaction = match bitcoin::consensus::encode::deserialize_hex(tx_hex) {
+        Ok(t) => t,
+        Err(_) => return InputsState::Unknown,
+    };
+    for input in &tx.input {
+        let prev = input.previous_output;
+        match rpc.get_tx_out(&prev.txid, prev.vout, Some(false)) {
+            Ok(Some(_)) => {}
+            Ok(None) => return InputsState::SomeSpent,
+            Err(_) => return InputsState::Unknown,
+        }
+    }
+    InputsState::AllUnspent
+}
+
+/// Run one UPDATE with string parameters; errors are logged, never fatal.
+fn update_tx(db: &Connection, sql: &str, params: &[&str]) {
+    match db.prepare(sql) {
+        Ok(mut stmt) => {
+            for (i, value) in params.iter().enumerate() {
+                if let Err(e) = stmt.bind((i + 1, Value::String(value.to_string()))) {
+                    error!("Failed to bind parameter {} of {}: {}", i + 1, sql, e);
+                    return;
+                }
+            }
+            let _ = stmt.next();
+        }
+        Err(e) => error!("Failed to prepare {}: {}", sql, e),
+    }
+}
+// ===== end UMBREL retry =====
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MyConfig {
@@ -271,6 +363,8 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
             //let query_tx = db.prepare("SELECT * FROM tbl_tx where status = :status").unwrap().into_iter();
             let mut pushed_txs: Vec<String> = Vec::new();
             let mut invalid_txs: std::collections::HashMap<String, String> = HashMap::new();
+            // UMBREL retry: rejected now, still possible later (see decide_push_outcome).
+            let mut retry_txs: std::collections::HashMap<String, String> = HashMap::new();
             for row_result in match query_tx.bind::<&[(_, Value)]>(
                 &[
                     (":locktime_threshold", LOCKTIME_THRESHOLD.into()),
@@ -303,15 +397,31 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                         pushed_txs.push(txid.to_string());
                     }
                     Err(err) => {
-                        warn!("Error: {}\n{}", err, txid);
-                        //store err in invalid_txs
-                        invalid_txs.insert(txid.to_string(), err.to_string());
+                        let err_text = err.to_string();
+                        let state = inputs_state(&rpc, tx);
+                        match decide_push_outcome(&err_text, state) {
+                            PushOutcome::Sent => {
+                                info!("tx {} already known to the node: {}", txid, err_text);
+                                pushed_txs.push(txid.to_string());
+                            }
+                            PushOutcome::Retry => {
+                                warn!(
+                                    "tx {} rejected ({}), inputs {:?}: retrying at the next block",
+                                    txid, err_text, state
+                                );
+                                retry_txs.insert(txid.to_string(), err_text);
+                            }
+                            PushOutcome::Final => {
+                                warn!("Error: {}\n{}", err_text, txid);
+                                invalid_txs.insert(txid.to_string(), err_text);
+                            }
+                        }
                     }
                 };
             }
 
             for txid in &pushed_txs {
-                let sql = "UPDATE tbl_tx SET status = 1 WHERE txid = ?";
+                let sql = "UPDATE tbl_tx SET status = 1, push_err = NULL WHERE txid = ?";
                 match db.prepare(sql) {
                     Ok(mut stmt) => {
                         if let Err(e) = stmt.bind((1, Value::String(txid.clone()))) {
@@ -324,6 +434,15 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                         error!("Failed to prepare status update: {}", e);
                     }
                 }
+            }
+            for (txid, txerr) in &retry_txs {
+                // Status stays 0 (waiting): the next block selects it again.
+                // push_err keeps the last reason for the dashboard.
+                update_tx(
+                    &db,
+                    "UPDATE tbl_tx SET push_err = ?, date_update = CURRENT_TIMESTAMP WHERE txid = ? AND status = 0",
+                    &[txerr, txid],
+                );
             }
             for (txid, txerr) in &invalid_txs {
                 let sql = "UPDATE tbl_tx SET status = 2, push_err = ? WHERE txid = ?";
@@ -351,18 +470,20 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
             // `confirmations` column feeds the dashboard state model
             // (WAITING / IN MEMPOOL / CONFIRMED / DONE ELSEWHERE).
             // Requires txindex=1 on Bitcoin Core. Fully parameterized (no SQLi).
-            let mut conf_txids: Vec<String> = Vec::new();
+            // UMBREL retry: the raw tx too, to check its inputs after an eviction.
+            let mut conf_txids: Vec<(String, String)> = Vec::new();
             if let Ok(mut check_stmt) =
-                db.prepare("SELECT txid FROM tbl_tx WHERE status = 1 AND network = ?")
+                db.prepare("SELECT txid, tx FROM tbl_tx WHERE status = 1 AND network = ?")
             {
                 let _ = check_stmt.bind((1, Value::String(network_params.db_field.clone())));
                 while let Ok(sqlite::State::Row) = check_stmt.next() {
                     if let Ok(t) = check_stmt.read::<String, _>("txid") {
-                        conf_txids.push(t);
+                        let raw = check_stmt.read::<String, _>("tx").unwrap_or_default();
+                        conf_txids.push((t, raw));
                     }
                 }
             }
-            for txid_str in &conf_txids {
+            for (txid_str, raw_tx) in &conf_txids {
                 let txid = match txid_str.parse::<bitcoin::Txid>() {
                     Ok(t) => t,
                     Err(_) => continue,
@@ -382,15 +503,35 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                         // Not found via getrawtransaction: if it is also gone from
                         // the mempool, our tx was evicted — mark it done-elsewhere.
                         if rpc.get_mempool_entry(&txid).is_err() {
-                            warn!(
-                                "tx {} not in mempool or chain — likely completed by another executor",
-                                txid_str
-                            );
-                            if let Ok(mut s) = db.prepare(
-                                "UPDATE tbl_tx SET status = 2, confirmations = -1, push_err = 'double-spent: tx evicted from mempool' WHERE txid = ?",
-                            ) {
-                                let _ = s.bind((1, Value::String(txid_str.clone())));
-                                let _ = s.next();
+                            // UMBREL retry: gone from the mempool. If its coins
+                            // are still unspent it was dropped (e.g. low fee),
+                            // not beaten: back to waiting, sent again at the
+                            // next block. Only spent coins mean done elsewhere.
+                            match inputs_state(&rpc, raw_tx) {
+                                InputsState::AllUnspent => {
+                                    warn!(
+                                        "tx {} dropped from the mempool, inputs unspent: sending it again",
+                                        txid_str
+                                    );
+                                    update_tx(
+                                        &db,
+                                        "UPDATE tbl_tx SET status = 0, confirmations = 0, push_err = 'dropped from the mempool, coins still unspent: sending it again', date_update = CURRENT_TIMESTAMP WHERE txid = ?",
+                                        &[txid_str],
+                                    );
+                                }
+                                InputsState::SomeSpent => {
+                                    warn!(
+                                        "tx {} not in mempool or chain — likely completed by another executor",
+                                        txid_str
+                                    );
+                                    update_tx(
+                                        &db,
+                                        "UPDATE tbl_tx SET status = 2, confirmations = -1, push_err = 'double-spent: tx evicted from mempool' WHERE txid = ?",
+                                        &[txid_str],
+                                    );
+                                }
+                                // Node not answering: decide at the next block.
+                                InputsState::Unknown => {}
                             }
                         }
                     }
@@ -753,6 +894,59 @@ async fn main() -> std::io::Result<()> {
             }
         }
         thread::sleep(Duration::from_millis(100)); // Sleep for 100ms
+    }
+}
+
+#[cfg(test)]
+mod retry_tests {
+    use super::*;
+
+    #[test]
+    fn low_fee_with_unspent_coins_is_retried() {
+        let err = "JSON-RPC error: RPC error response: RpcError { code: -26, message: \"mempool min fee not met, 120 < 300\", data: None }";
+        assert_eq!(decide_push_outcome(err, InputsState::AllUnspent), PushOutcome::Retry);
+        let err = "JSON-RPC error: RPC error response: RpcError { code: -26, message: \"min relay fee not met, 100 < 110\", data: None }";
+        assert_eq!(decide_push_outcome(err, InputsState::AllUnspent), PushOutcome::Retry);
+    }
+
+    #[test]
+    fn node_unreachable_is_retried() {
+        let err = "JSON-RPC error: transport error: Couldn't connect to host";
+        assert_eq!(decide_push_outcome(err, InputsState::Unknown), PushOutcome::Retry);
+    }
+
+    #[test]
+    fn conflict_still_in_mempool_is_retried() {
+        // Another executor's copy waits in the mempool: it may be dropped.
+        let err = "RpcError { code: -26, message: \"txn-mempool-conflict\", data: None }";
+        assert_eq!(decide_push_outcome(err, InputsState::AllUnspent), PushOutcome::Retry);
+    }
+
+    #[test]
+    fn spent_coins_are_final() {
+        let err = "RpcError { code: -25, message: \"bad-txns-inputs-missingorspent\", data: None }";
+        assert_eq!(decide_push_outcome(err, InputsState::SomeSpent), PushOutcome::Final);
+        // Whatever the text: spent coins can never come back.
+        let err = "RpcError { code: -26, message: \"mempool min fee not met\", data: None }";
+        assert_eq!(decide_push_outcome(err, InputsState::SomeSpent), PushOutcome::Final);
+    }
+
+    #[test]
+    fn already_known_is_sent() {
+        for msg in [
+            "RpcError { code: -27, message: \"txn-already-in-mempool\", data: None }",
+            "RpcError { code: -27, message: \"Transaction already in block chain\", data: None }",
+            "RpcError { code: -27, message: \"Transaction outputs already in utxo set\", data: None }",
+            "RpcError { code: -26, message: \"txn-already-known\", data: None }",
+        ] {
+            assert_eq!(decide_push_outcome(msg, InputsState::SomeSpent), PushOutcome::Sent, "{msg}");
+            assert_eq!(decide_push_outcome(msg, InputsState::AllUnspent), PushOutcome::Sent, "{msg}");
+        }
+    }
+
+    #[test]
+    fn unknown_coins_never_give_up() {
+        assert_eq!(decide_push_outcome("anything", InputsState::Unknown), PushOutcome::Retry);
     }
 }
 

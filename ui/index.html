@@ -1071,6 +1071,7 @@
         <div class="tx-legend">
           <div class="tx-legend-title">Transaction states</div>
           <span class="item"><span class="status-badge waiting"><span class="dot"></span>WAITING</span> <span class="desc">locktime not reached yet</span></span>
+          <span class="item"><span class="status-badge waiting"><span class="dot"></span>RETRYING</span> <span class="desc">due, last broadcast rejected: sent again at every block</span></span>
           <span class="item"><span class="status-badge mempool"><span class="dot"></span>IN MEMPOOL</span> <span class="desc">broadcast, not yet confirmed</span></span>
           <span class="item"><span class="status-badge confirmed"><span class="dot"></span>CONFIRMED</span> <span class="desc">confirmed on-chain</span></span>
           <span class="item"><span class="status-badge elsewhere"><span class="dot"></span>DONE ELSEWHERE</span> <span class="desc">completed by another executor</span></span>
@@ -1333,6 +1334,12 @@ function formatSats(sats) {
 function resolveState(tx) {
   const st = parseInt(tx.status, 10);
   const c  = parseInt(tx.confirmations, 10);
+  // UMBREL retry: status 0 with a rejection reason = due, but the last
+  // broadcast was refused (e.g. fee too low for a full mempool); the pusher
+  // sends it again at every new block. The detail view shows the reason.
+  if (st === 0 && (tx.retrying === true || (tx.push_err && tx.push_err !== '')))
+    return { ord: 0, cls: 'waiting', label: 'RETRYING',
+      title: 'Due, but the last broadcast was rejected — sent again at every new block. See details for the reason.' };
   if (st === 0) return { ord: 0, cls: 'waiting', label: 'WAITING',
     title: 'Locktime not reached yet — not broadcast' };
   if (st === 1) return c > 0
