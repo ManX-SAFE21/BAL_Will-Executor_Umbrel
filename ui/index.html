@@ -1086,13 +1086,13 @@
 
         <div class="tx-legend">
           <div class="tx-legend-title">Transaction states</div>
-          <span class="item" title="Locktime not reached yet: not broadcast."><span class="status-badge st-waiting"><span class="dot"></span>WAITING</span><span class="desc">Delivery date not reached yet</span></span>
-          <span class="item" title="Broadcast, not yet confirmed."><span class="status-badge st-mempool"><span class="dot"></span>IN MEMPOOL</span><span class="desc">Sent, waiting for the first confirmation</span></span>
-          <span class="item" title="Confirmed on-chain."><span class="status-badge st-confirmed"><span class="dot"></span>CONFIRMED</span><span class="desc">Done: the heirs received the funds</span></span>
-          <span class="item" title="For example the fee is too low at the moment. Sent again at every block for a day, then hourly, then daily."><span class="status-badge st-retrying"><span class="dot"></span>RETRYING</span><span class="desc">Refused for now, it will be sent again</span></span>
-          <span class="item" title="A will can have two copies with a different fee. Only one of them can be confirmed."><span class="status-badge st-unneeded"><span class="dot"></span>NOT NEEDED</span><span class="desc">The other copy (1/2 or 2/2) was sent instead</span></span>
-          <span class="item" title="Our copy did not go through because the coins were already spent."><span class="status-badge st-elsewhere"><span class="dot"></span>DONE ELSEWHERE</span><span class="desc">Completed by another executor</span></span>
-          <span class="item" title="For example a bad signature: it can never be confirmed."><span class="status-badge st-failed"><span class="dot"></span>REJECTED</span><span class="desc">Invalid transaction, never sent again</span></span>
+          <span class="item" title="Locktime not reached yet: not broadcast."><span class="status-badge st-waiting" data-state="1"><span class="dot"></span>WAITING</span><span class="desc">Delivery date not reached yet</span></span>
+          <span class="item" title="Broadcast, not yet confirmed."><span class="status-badge st-mempool" data-state="2"><span class="dot"></span>IN MEMPOOL</span><span class="desc">Sent, waiting for the first confirmation</span></span>
+          <span class="item" title="Confirmed on-chain."><span class="status-badge st-confirmed" data-state="3"><span class="dot"></span>CONFIRMED</span><span class="desc">Done: the heirs received the funds</span></span>
+          <span class="item" title="For example the fee is too low at the moment. Sent again at every block for a day, then hourly, then daily."><span class="status-badge st-retrying" data-state="4"><span class="dot"></span>RETRYING</span><span class="desc">Refused for now, it will be sent again</span></span>
+          <span class="item" title="A will can have two copies with a different fee. Only one of them can be confirmed."><span class="status-badge st-unneeded" data-state="5"><span class="dot"></span>NOT NEEDED</span><span class="desc">The other copy (1/2 or 2/2) was sent instead</span></span>
+          <span class="item" title="Our copy did not go through because the coins were already spent."><span class="status-badge st-elsewhere" data-state="6"><span class="dot"></span>DONE ELSEWHERE</span><span class="desc">Completed by another executor</span></span>
+          <span class="item" title="For example a bad signature: it can never be confirmed."><span class="status-badge st-failed" data-state="7"><span class="dot"></span>REJECTED</span><span class="desc">Invalid transaction, never sent again</span></span>
         </div>
 
         <div class="net-indicator">Network <span class="net-name">—</span></div>
@@ -1349,6 +1349,9 @@ function formatSats(sats) {
    status: 0=waiting, 1=broadcast, 2=failed; confirmations: -1 means the tx was
    evicted from the mempool (another executor won the race — good for the heir),
    any other value on status=2 is a genuine broadcast rejection. */
+// Fixed number of each state: the same in every language. Never renumber or
+// reuse one; a new state takes the next number. Table: README "Transaction states".
+const STATE_CODE = { waiting: 1, mempool: 2, confirmed: 3, retrying: 4, unneeded: 5, elsewhere: 6, failed: 7 };
 function resolveState(tx) {
   const st = parseInt(tx.status, 10);
   const c  = parseInt(tx.confirmations, 10);
@@ -1386,7 +1389,7 @@ function levelTag(tx) {
 function stateBadge(tx) {
   const s = resolveState(tx);
   const t = s.title.replace(/"/g, '&quot;');
-  return '<span class="status-badge st-' + s.cls + '" title="' + t + '"><span class="dot"></span>' + s.label + '</span>';
+  return '<span class="status-badge st-' + s.cls + '" data-state="' + STATE_CODE[s.cls] + '" title="State ' + STATE_CODE[s.cls] + ': ' + t + '"><span class="dot"></span>' + s.label + '</span>';
 }
 
 /* ---- Utility: short txid with ellipsis ---- */

@@ -79,6 +79,24 @@ Full guide: [INSTALL.md](INSTALL.md)
 
 ---
 
+## Transaction states
+
+Each state has a fixed number and a fixed colour, the same in every language. Translate only the
+name: refer to a state by its **number**. Never renumber or reuse one.
+
+| No. | State | Colour | Meaning |
+|---|---|---|---|
+| **1** | WAITING | `#5AA9FF` | Delivery date not reached yet |
+| **2** | IN MEMPOOL | `#FFD43B` | Sent, waiting for the first confirmation |
+| **3** | CONFIRMED | `#3DDC84` | Done: the heirs received the funds |
+| **4** | RETRYING | `#FF8A1F` | Refused for now, it will be sent again |
+| **5** | NOT NEEDED | `#A9B4C4` | The other copy (1/2 or 2/2) was sent instead |
+| **6** | DONE ELSEWHERE | `#B794FF` | Completed by another executor |
+| **7** | REJECTED | `#FF4455` | Invalid transaction, never sent again |
+
+"1/2" and "2/2" next to a state are two copies of the same will with a different fee: only one of
+them can be confirmed.
+
 ## API Reference
 
 All endpoints accessible via the dashboard at `/api/*` and directly at `/*`:
