@@ -1,7 +1,8 @@
 // Regtest check of the fee levels (one will, several copies with a higher fee and a
 // later date). Bitcoin Core runs in WSL, the pusher on Windows. Usage:
-//   node fee-levels.js <bal-pusher.exe> <rpc port> <EMPTY work dir, deleted first> <a|b>
-// a = one will from start to end, b = executor off, first level confirmed, heir removed.
+//   node fee-levels.js <bal-pusher.exe> <rpc port> <EMPTY work dir, deleted first> <a|b|c>
+// a = one will from start to end, b = executor off, first level confirmed, heir removed,
+// c = coins protected (tbl_value).
 const {spawn}=require('child_process'),{DatabaseSync}=require('node:sqlite'),fs=require('fs');
 const [,,exe,port,dir,part]=process.argv;fs.rmSync(dir,{recursive:true,force:true});fs.mkdirSync(dir,{recursive:true});
 const DAY=86400,G=7,zmq=+port+1;let T=1900000000,wal='',node;
@@ -26,10 +27,23 @@ async function will(c,rate,lock,nh=3){const mk=async fee=>{const outs=addr.slice
 const pool=async t=>(await rpc('getrawmempool')).includes(t);
 const row=t=>db(d=>d.prepare('SELECT * FROM tbl_tx WHERE txid=?').get(t));
 const stats=()=>db(d=>d.prepare('SELECT totals,waiting,sent,failed FROM tbl_stats').get());
+const val=()=>db(d=>{const v=d.prepare('SELECT protected_sats p,active_plans a,expected_fees f FROM tbl_value').get();return v?[v.p,v.a,v.f].join(' '):'niente'});
+const age=(t,days)=>db(d=>d.prepare("UPDATE tbl_tx SET date_creation=datetime('now',?) WHERE txid=?").run('-'+days+' days',t));
 let bad=0;const check=(n,ok,x='')=>{if(!ok)bad++;console.log(ok?'OK  ':'NO  ',n,ok?'':x)};
 (async()=>{try{await start(true);await rpc('setmocktime',[T]);await rpc('createwallet',['w']);mine=await rpc('getnewaddress',[],true);await rpc('generatetoaddress',[110,mine]);
  for(let i=0;i<4;i++)addr.push(await rpc('getnewaddress',['','bech32'],true));
- let D,c,lo,hi;if(part!=="b"){D=T+5*DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+G*DAY);
+ let D,c,lo,hi;if(part==='c'){const V=(n,w)=>{const g=val();check(n,g===w,g+' invece di '+w)};D=T+50*DAY;c=await coin();
+ for(let i=0;i<3;i++){for(const [r,g] of [[10,0],[100,G]])age(await will(c,r,D-i*DAY+g*DAY),30-i*10)}await push();V('6 buste, 3 versioni a due fee: 1 BTC, 1 piano, 1 fee','100000000 1 1000');
+ await rpc('lockunspent',[false,[c]],true);const c2=await coin();await rpc('lockunspent',[false,[c2]],true);const o=await will(c2,10,D+90*DAY);await push();V('altro portafoglio: si somma','200000000 2 2000');
+ // a plan with two deliveries: the second spends the change of the first
+ const p1=await rpc('decoderawtransaction',[row(o).tx]);const pv=[{txid:o,vout:0,scriptPubKey:p1.vout[0].scriptPubKey.hex,amount:p1.vout[0].value}];
+ const ch=await rpc('signrawtransactionwithwallet',[await rpc('createrawtransaction',[[{txid:o,vout:0,sequence:0xfffffffd}],[{[addr[3]]:0.3}],D+400*DAY]),pv],true);const cid=(await rpc('decoderawtransaction',[ch.hex])).txid;
+ db(x=>x.prepare("INSERT INTO tbl_tx(txid,tx,locktime,network,our_fees,status) VALUES(?,?,?,'regtest','1000',0)").run(cid,ch.hex,D+400*DAY));await push();V('seconda consegna dello stesso piano: stessi BTC, una fee in piu','200000000 2 3000');
+ const sp=await rpc('signrawtransactionwithwallet',[await rpc('createrawtransaction',[[c],[{[mine]:0.999}]])],true);await rpc('sendrawtransaction',[sp.hex]);await push();V('il proprietario spende: quel piano esce subito','100000000 1 2000');
+ await rpc('generatetoaddress',[1,mine]);await push();V('  e resta fuori dopo la conferma','100000000 1 2000');
+ await travel(D+90*DAY+3700);await push();check('prima consegna spedita',await pool(o));await rpc('generatetoaddress',[1,mine]);await push();
+ const left=Math.round(p1.vout[0].value*1e8);V('prima consegna confermata: resta la parte della seconda',left+' 1 1000');
+ }if(part==="c")return;if(part!=="b"){D=T+5*DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+G*DAY);
  await push();check('prima della data non parte niente',!await pool(lo)&&!await pool(hi));
  check('conta 1 eredita, non 2',stats().totals===1&&stats().waiting===1,JSON.stringify(stats()));
  await travel(D+3700);await push();check('alla consegna parte la 10',await pool(lo)&&!await pool(hi));

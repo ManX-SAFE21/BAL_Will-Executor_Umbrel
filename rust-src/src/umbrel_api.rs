@@ -89,6 +89,14 @@ pub struct StatsResponse {
     // Umbrel additions (need the `confirmations` column):
     pub confirmed_profit: i64,
     pub mempool_profit: i64,
+    // Umbrel, see value.rs. None until the pusher has checked the coins.
+    pub protected_sats: Option<i64>,
+    pub active_plans: Option<i64>,
+    pub expected_fees: Option<i64>,
+    /// Wills confirmed on chain through this executor.
+    pub delivered: i64,
+    /// Day of the first envelope received.
+    pub since: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -183,8 +191,13 @@ async fn stats(path: web::Path<String>) -> impl Responder {
                IFNULL((SELECT SUM(CAST(our_fees AS INTEGER)) FROM tbl_tx \
                        WHERE status=1 AND confirmations>0 AND network=s.chain), 0) AS confirmed_profit, \
                IFNULL((SELECT SUM(CAST(our_fees AS INTEGER)) FROM tbl_tx \
-                       WHERE status=1 AND confirmations=0 AND network=s.chain), 0) AS mempool_profit \
-               FROM tbl_stats s WHERE s.chain = ?";
+                       WHERE status=1 AND confirmations=0 AND network=s.chain), 0) AS mempool_profit, \
+               v.protected_sats, v.active_plans, v.expected_fees, \
+               (SELECT COUNT(DISTINCT COALESCE(will_key, txid)) FROM tbl_tx \
+                       WHERE status=1 AND confirmations>0 AND network=s.chain) AS delivered, \
+               (SELECT date(MIN(date_creation)) FROM tbl_tx \
+                       WHERE network=s.chain AND tx IS NOT NULL AND tx != '') AS since \
+               FROM tbl_stats s LEFT JOIN tbl_value v ON v.chain = s.chain WHERE s.chain = ?";
     let mut stmt = match db.prepare(sql) {
         Ok(s) => s,
         Err(e) => {
@@ -211,6 +224,11 @@ async fn stats(path: web::Path<String>) -> impl Responder {
             unique_inputs: stmt.read::<i64, _>("unique_inputs").unwrap_or(0),
             confirmed_profit: stmt.read::<i64, _>("confirmed_profit").unwrap_or(0),
             mempool_profit: stmt.read::<i64, _>("mempool_profit").unwrap_or(0),
+            protected_sats: stmt.read::<Option<i64>, _>("protected_sats").ok().flatten().map(crate::value::rounded),
+            active_plans: stmt.read::<Option<i64>, _>("active_plans").ok().flatten(),
+            expected_fees: stmt.read::<Option<i64>, _>("expected_fees").ok().flatten(),
+            delivered: stmt.read::<i64, _>("delivered").unwrap_or(0),
+            since: stmt.read::<Option<String>, _>("since").ok().flatten(),
         });
     }
     HttpResponse::Ok().json(out)
@@ -227,7 +245,7 @@ fn other_levels_sql(higher: bool) -> String {
     format!(
         "(SELECT COUNT(*) FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key AND s.network = tbl_tx.network \
           AND s.locktime {when} tbl_tx.locktime \
-          AND ABS(strftime('%s', s.date_creation) - strftime('%s', tbl_tx.date_creation)) <= 600 \
+          AND ABS(strftime('%s', s.date_creation) - strftime('%s', tbl_tx.date_creation)) <= 60 \
           AND {} {paid} {})",
         out("s"),
         out("tbl_tx")
@@ -278,7 +296,8 @@ async fn txlist(req: HttpRequest) -> impl Responder {
         "DESC"
     };
 
-    let mut where_parts: Vec<&str> = vec!["1=1"];
+    // A row without a transaction is a placeholder: nothing to show.
+    let mut where_parts: Vec<&str> = vec!["tx IS NOT NULL AND tx != ''"];
     let mut binds: Vec<Value> = Vec::new();
     if let Some(ref net) = network {
         where_parts.push("network = ?");

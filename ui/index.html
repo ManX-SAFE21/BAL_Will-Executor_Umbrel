@@ -191,12 +191,6 @@
     }
 
     /* ---- Stat row ---- */
-    .stat-grid-top, .stat-grid-fees {
-      display: grid;
-      gap: 12px;
-    }
-    .stat-grid-top { grid-template-columns: repeat(4, 1fr) 1.3fr; }
-    .stat-grid-fees { grid-template-columns: repeat(4, 1fr); margin-top: 12px; }
     .stat-box {
       background: var(--surface2);
       border: 1px solid var(--border);
@@ -294,7 +288,12 @@
       .block-hero-num { font-size: 30px; }
     }
     .stat-value.red    { color: var(--error); }
-    .stat-footnote { font-size: 20px; color: var(--text-muted); margin-top: 8px; }
+    .stat-value.blue   { color: #5AA9FF; }
+    .stat-footnote { font-size: 13px; color: var(--text-muted); margin-top: 14px; }
+    .value-grid { display: grid; grid-template-columns: 1.6fr 1fr 1fr; gap: 12px; }
+    .value-grid .stat-value { font-size: 26px; }
+    .value-sub { font-size: 12px; color: var(--text-muted); margin: 18px 0 8px; }
+    .fee-grid { display: grid; grid-template-columns: repeat(3, 1fr); gap: 12px; }
 
     /* ---- Info rows ---- */
     .info-row {
@@ -722,9 +721,9 @@
       main { padding: 16px 14px; }
       header { padding: 0 14px; }
       .tx-scroll { overflow-x: auto; }
-      .stat-grid-top { grid-template-columns: 1fr 1fr; }
-      .stat-grid-top .stat-box.highlight { grid-column: 1 / -1; }
-      .stat-grid-fees { grid-template-columns: 1fr 1fr; }
+      .value-grid { grid-template-columns: 1fr 1fr; }
+      .value-grid .highlight { grid-column: 1 / -1; }
+      .fee-grid { grid-template-columns: 1fr; }
       .logo-sub { display: none; }
     }
     /* Logo, network selector and pages no longer fit on one line: pages go to a
@@ -829,25 +828,24 @@
       <!-- Network stats card -->
       <div class="card">
         <div class="card-title">Network Stats — <span id="active-net-label">…</span></div>
-        <div class="stat-grid-top">
-          <div class="stat-box compact"><div class="stat-label">Total TXs</div><div class="stat-value" id="s-total">—</div></div>
-          <div class="stat-box compact"><div class="stat-label">Waiting</div><div class="stat-value orange" id="s-waiting">—</div></div>
-          <div class="stat-box compact"><div class="stat-label">Sent</div><div class="stat-value green" id="s-sent">—</div></div>
-          <div class="stat-box compact"><div class="stat-label">Elsewhere</div><div class="stat-value red" id="s-failed">—</div></div>
-          <div class="stat-box compact highlight" title="Estimated total inheritance-fee value handled by the protocol: fees we collected, plus an estimate of what competitors collected, plus fees still pending or scheduled. Based on our own fee as the unit of estimation.">
-            <div class="stat-eyebrow">Estimate</div><div class="stat-label">Protocol Value*</div><div class="stat-value" id="fee-total">—</div></div>
+        <div class="value-grid">
+          <div class="stat-box highlight" title="Sum of the coins covered by a waiting inheritance. Each coin is counted once and only while it is still unspent on the blockchain. Rounded for privacy.">
+            <div class="stat-label">Bitcoin protected</div><div class="stat-value" id="v-protected">—</div></div>
+          <div class="stat-box" title="Inheritance plans whose coins are still there. Updates of a plan count as one.">
+            <div class="stat-label">Active inheritances</div><div class="stat-value blue" id="v-active">—</div></div>
+          <div class="stat-box" title="Inheritances confirmed on the blockchain.">
+            <div class="stat-label">Delivered</div><div class="stat-value green" id="v-delivered">—</div></div>
         </div>
-        <div class="stat-grid-fees">
-          <div class="stat-box" title="Fees on transactions confirmed on-chain — actually collected by this executor.">
-            <div class="stat-label">Earned*</div><div class="stat-value green" id="fee-earned">—</div></div>
-          <div class="stat-box" title="Fees on transactions broadcast but not yet confirmed (still in the mempool).">
-            <div class="stat-label">In Mempool*</div><div class="stat-value yellow" id="fee-mempool">—</div></div>
-          <div class="stat-box" title="Fees on transactions still waiting for their locktime — not broadcast yet.">
-            <div class="stat-label">Scheduled*</div><div class="stat-value orange" id="fee-scheduled">—</div></div>
-          <div class="stat-box" title="Estimated fee collected by a competing executor. We only see our own transactions, so when ours does not go through we assume another executor completed it and earned a similar fee — inheritance fees tend to converge to a market median, so our own fee is used as the estimate.">
-            <div class="stat-label">Missed* <span class="stat-tag">Estimate</span></div><div class="stat-value red" id="fee-missed">—</div></div>
+        <div class="value-sub">Executor fees</div>
+        <div class="fee-grid">
+          <div class="stat-box compact" title="Confirmed on the blockchain and paid to this executor.">
+            <div class="stat-label">Earned</div><div class="stat-value green" id="fee-earned">—</div></div>
+          <div class="stat-box compact" title="Sent, waiting for the first confirmation.">
+            <div class="stat-label">In mempool</div><div class="stat-value yellow" id="fee-mempool">—</div></div>
+          <div class="stat-box compact" title="Fees of the active inheritances, latest version only. Collected only if they are delivered by this executor.">
+            <div class="stat-label">Expected</div><div class="stat-value orange" id="fee-scheduled">—</div></div>
         </div>
-        <div class="stat-footnote">* Since the activation date of this Will-Executor. Values are <b>estimates</b> based on our own inheritance fee. Only <b>Earned</b> is income we actually collected; <b>Missed</b> estimates what competing executors earned (we only see our own transactions), and <b>Protocol Value</b> is the sum of all four.</div>
+        <div class="stat-footnote"><span id="v-since"></span>Only inheritances entrusted to this executor. Checked on the blockchain by its own Bitcoin node.</div>
       </div>
 
       <!-- Network info card (address + fee) -->
@@ -1562,30 +1560,27 @@ async function selectNetwork(net) {
     const j = await r.json();
     if (j && j.length > 0) {
       const s = j[0];
-      document.getElementById('s-total').textContent        = s.totals        ?? '—';
-      document.getElementById('s-waiting').textContent      = s.waiting       ?? '—';
-      document.getElementById('s-sent').textContent         = s.sent          ?? '—';
-      document.getElementById('s-failed').textContent       = s.failed        ?? '—';
-      // Disjoint fee buckets — each tx counts once; Total Tracked is their sum.
-      const earned    = parseInt(s.confirmed_profit) || 0;  // status=1, confirmed on-chain
-      const mempool   = parseInt(s.mempool_profit)   || 0;  // status=1, broadcast, unconfirmed
-      const scheduled = parseInt(s.waiting_profit)   || 0;  // status=0, locktime not reached
-      const missed    = parseInt(s.missed_profit)    || 0;  // status=2, not collected
-      document.getElementById('fee-earned').textContent    = formatSats(earned);
-      document.getElementById('fee-mempool').textContent   = formatSats(mempool);
-      document.getElementById('fee-scheduled').textContent = formatSats(scheduled);
-      document.getElementById('fee-missed').textContent    = formatSats(missed);
-      document.getElementById('fee-total').textContent     = formatSats(earned + mempool + scheduled + missed);
+      const set = (id, v) => { document.getElementById(id).textContent = v ?? '—'; };
+      set('v-protected', formatProtected(s.protected_sats));
+      set('v-active',    s.active_plans);
+      set('v-delivered', s.delivered);
+      set('v-since', s.since ? 'Counting since ' + new Date(s.since + 'T00:00:00Z').toLocaleDateString('en-GB', { day: 'numeric', month: 'long', year: 'numeric', timeZone: 'UTC' }) + '. ' : '');
+      set('fee-earned',    formatSats(parseInt(s.confirmed_profit) || 0));
+      set('fee-mempool',   formatSats(parseInt(s.mempool_profit)   || 0));
+      set('fee-scheduled', s.expected_fees == null ? null : formatSats(s.expected_fees));
     } else {
-      ['s-total','s-waiting','s-sent','s-failed','fee-earned','fee-mempool','fee-scheduled','fee-missed','fee-total'].forEach(id => {
-        document.getElementById(id).textContent = '0';
-      });
+      STAT_IDS.forEach(id => { document.getElementById(id).textContent = '—'; });
     }
   } catch (e) {
-    ['s-total','s-waiting','s-sent','s-failed','fee-earned','fee-mempool','fee-scheduled','fee-missed','fee-total'].forEach(id => {
-      document.getElementById(id).textContent = '?';
-    });
+    STAT_IDS.forEach(id => { document.getElementById(id).textContent = '?'; });
   }
+}
+const STAT_IDS = ['v-protected', 'v-active', 'v-delivered', 'fee-earned', 'fee-mempool', 'fee-scheduled'];
+/* Rounded by the server to two significant digits, for privacy. */
+function formatProtected(sats) {
+  if (sats == null) return null;
+  const n = Number(sats) / 1e8;
+  return n ? '≈ ' + Number(n.toPrecision(2)) + ' BTC' : '0 BTC';
 }
 
 /* ---- Load Tor address ---- */

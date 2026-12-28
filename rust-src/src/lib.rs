@@ -6,3 +6,4 @@ pub mod xpub;
 // Kept separate from upstream src/ so future syncs from Gitea stay trivial.
 #[cfg(feature = "server")]
 pub mod umbrel_api;
+pub mod value;

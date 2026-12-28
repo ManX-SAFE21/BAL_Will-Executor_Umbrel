@@ -11,7 +11,7 @@ use serde::Deserialize;
 use serde::Serialize;
 use serde_json::json;
 use sqlite::{Connection, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::env;
 use std::error::Error as StdError;
 use std::str;
@@ -20,6 +20,7 @@ use zmq::{Context, Socket};
 
 use bal_server::db::{add_fee_level_columns, open_db, wills_sql};
 use bal_server::validation::is_valid_welist_url;
+use bal_server::value::Envelope;
 use base64::{Engine as _, engine::general_purpose};
 use reqwest::Client as rClient;
 use std::net::SocketAddr;
@@ -396,6 +397,60 @@ fn later_levels_sent(db: &Connection, txid: &str) -> Vec<String> {
     found
 }
 // ===== end UMBREL fee levels =====
+
+/// UMBREL: count the coins really protected (see value.rs) and store the result.
+/// If the node does not answer, the previous figures stay.
+fn update_value(db: &Connection, rpc: &Client, network: &str) {
+    let mut all: Vec<Envelope> = Vec::new();
+    let mut waiting: HashSet<String> = HashSet::new();
+    let sql = "SELECT txid, tx, status, COALESCE(will_key, txid) AS k, \
+               CAST(strftime('%s', date_creation) AS INTEGER) AS created, CAST(our_fees AS INTEGER) AS fee \
+               FROM tbl_tx WHERE network = ? AND tx IS NOT NULL AND tx != ''";
+    let mut st = match db.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("cannot read the envelopes: {}", e);
+            return;
+        }
+    };
+    let _ = st.bind((1, network));
+    while let Ok(sqlite::State::Row) = st.next() {
+        let (Ok(txid), Ok(raw)) = (st.read::<String, _>("txid"), st.read::<String, _>("tx")) else { continue };
+        let Ok(tx) = bitcoin::consensus::encode::deserialize_hex::<bitcoin::Transaction>(&raw) else { continue };
+        let status = st.read::<i64, _>("status").unwrap_or(2);
+        if status == 0 {
+            waiting.insert(txid.clone());
+        }
+        all.push(Envelope {
+            txid,
+            will_key: st.read::<String, _>("k").unwrap_or_default(),
+            created: st.read::<Option<i64>, _>("created").ok().flatten().unwrap_or(0),
+            fee: st.read::<Option<i64>, _>("fee").ok().flatten().unwrap_or(0),
+            inputs: tx.input.iter().map(|i| i.previous_output.to_string()).collect(),
+            sent: status == 1,
+        });
+    }
+    let coin = |c: &String| -> Result<Option<i64>, Error> {
+        let (txid, vout) = c.split_once(':').unwrap_or((c, "0"));
+        // null = spent, also by a transaction still in the mempool.
+        let out: serde_json::Value =
+            rpc.call("gettxout", &[txid.into(), vout.parse::<u32>().unwrap_or(0).into(), true.into()])?;
+        Ok(out.get("value").and_then(|v| v.as_f64()).map(|btc| (btc * 1e8).round() as i64))
+    };
+    match bal_server::value::compute(&all, &waiting, coin) {
+        Ok(v) => {
+            let sql = format!(
+                "INSERT INTO tbl_value(chain, protected_sats, active_plans, expected_fees) VALUES (?, {}, {}, {}) \
+                 ON CONFLICT(chain) DO UPDATE SET protected_sats = excluded.protected_sats, \
+                 active_plans = excluded.active_plans, expected_fees = excluded.expected_fees, \
+                 updated_at = CURRENT_TIMESTAMP",
+                v.protected_sats, v.active_plans, v.expected_fees
+            );
+            update_tx(db, &sql, &[network]);
+        }
+        Err(e) => warn!("protected coins not counted, node not answering: {}", e),
+    }
+}
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MyConfig {
@@ -899,6 +954,7 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                 }
             }
             // ===== end UMBREL confirmation tracking =====
+            update_value(&db, &rpc, &network_params.db_field);
 
             if let Err(e) = send_stats_report(cfg, bcinfo).await {
                 error!("send_stats_report failed: {}", e);

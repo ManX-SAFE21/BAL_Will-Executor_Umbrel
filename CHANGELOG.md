@@ -3,6 +3,16 @@
 All notable changes to this Umbrel app package are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.3.2-umbrel.16
+
+- Dashboard: real value instead of estimates. **Bitcoin protected** (each coin counted once, only
+  while unspent, rounded), **Active inheritances** (updates of a plan count as one), **Delivered**,
+  fees of the latest versions only, and the date the count starts from. The pusher checks the coins
+  on its own node at every block (`value.rs`, table `tbl_value`). "Missed", "Elsewhere" and
+  "Protocol value" are gone: they could not be proved.
+- Rows without a transaction (placeholders) are no longer listed or counted; nothing is deleted.
+- "1/2" and "2/2" only for copies received within one minute.
+
 ## 0.3.2-umbrel.15
 
 - Fix: updates of a will (same fee, new date) were shown as fee levels, e.g. "3/10". Only copies

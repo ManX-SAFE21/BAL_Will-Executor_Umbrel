@@ -151,17 +151,23 @@ pub fn add_fee_level_columns(db: &Connection) {
     let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN will_key TEXT");
     let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN first_try INTEGER");
     let _ = db.execute("CREATE INDEX IF NOT EXISTS idx_tx_will_key ON tbl_tx(will_key);");
+    // Written by bal-pusher at every block (see value.rs), read by the dashboard.
+    let _ = db.execute(
+        "CREATE TABLE IF NOT EXISTS tbl_value (chain TEXT PRIMARY KEY, protected_sats INTEGER, \
+         active_plans INTEGER, expected_fees INTEGER, updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);",
+    );
 }
 
 /// SQL giving one row per WILL (not per transaction) with the columns network,
 /// is_sent, is_waiting, fee: the fee levels of a will are one inheritance and
 /// can pay the executor only once. `waiting` is the condition of a waiting row.
-/// Rows without a will_key yet count on their own.
+/// Rows without a will_key yet count on their own; placeholders without a
+/// transaction do not count.
 pub fn wills_sql(waiting: &str) -> String {
     format!(
         "SELECT network, MAX(status = 1) AS is_sent, MAX(status = 0) AS is_open, \
          MAX({waiting}) AS is_waiting, MAX(CAST(our_fees AS INTEGER)) AS fee \
-         FROM tbl_tx GROUP BY network, COALESCE(will_key, txid)"
+         FROM tbl_tx WHERE tx IS NOT NULL AND tx != '' GROUP BY network, COALESCE(will_key, txid)"
     )
 }
 
