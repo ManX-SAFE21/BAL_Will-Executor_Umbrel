@@ -6,7 +6,7 @@ Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ## Unreleased
 
 - **Fee levels.** A wallet may leave several copies of the same will (same coins, same heirs), each
-  with a higher fee and a later locktime, e.g. 10 sat/vB on the delivery date and 100 sat/vB fifteen
+  with a higher fee and a later locktime, e.g. 10 sat/vB on the delivery date and 100 sat/vB seven
   days later. The executor now treats them as one inheritance:
   - lower level first, the next one only after the time between their locktimes, also when the
     executor was off and finds them all due together (it used to send them all at once, so the heirs

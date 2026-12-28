@@ -4,7 +4,7 @@
 // a = one will from start to end, b = executor off, first level confirmed, heir removed.
 const {spawn}=require('child_process'),{DatabaseSync}=require('node:sqlite'),fs=require('fs');
 const [,,exe,port,dir,part]=process.argv;fs.rmSync(dir,{recursive:true,force:true});fs.mkdirSync(dir,{recursive:true});
-const DAY=86400,zmq=+port+1;let T=1900000000,wal='',node;
+const DAY=86400,G=7,zmq=+port+1;let T=1900000000,wal='',node;
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
 async function rpc(m,p=[],w=false){const r=await fetch(`http://127.0.0.1:${port}/${w?'wallet/w':''}`,{method:'POST',headers:{Authorization:'Basic '+Buffer.from('lab:lab').toString('base64')},body:JSON.stringify({method:m,params:p})});const j=await r.json();if(j.error)throw new Error(m+': '+j.error.message);return j.result}
 async function start(first){const nd=`~/schei-fee-lab/we-${port}`;
@@ -29,12 +29,12 @@ const stats=()=>db(d=>d.prepare('SELECT totals,waiting,sent,failed FROM tbl_stat
 let bad=0;const check=(n,ok,x='')=>{if(!ok)bad++;console.log(ok?'OK  ':'NO  ',n,ok?'':x)};
 (async()=>{try{await start(true);await rpc('setmocktime',[T]);await rpc('createwallet',['w']);mine=await rpc('getnewaddress',[],true);await rpc('generatetoaddress',[110,mine]);
  for(let i=0;i<4;i++)addr.push(await rpc('getnewaddress',['','bech32'],true));
- let D,c,lo,hi;if(part!=="b"){D=T+5*DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+15*DAY);
+ let D,c,lo,hi;if(part!=="b"){D=T+5*DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+G*DAY);
  await push();check('prima della data non parte niente',!await pool(lo)&&!await pool(hi));
  check('conta 1 eredita, non 2',stats().totals===1&&stats().waiting===1,JSON.stringify(stats()));
  await travel(D+3700);await push();check('alla consegna parte la 10',await pool(lo)&&!await pool(hi));
- await travel(D+14*DAY);await push();check('dopo 14 giorni c\'e ancora la 10',await pool(lo));
- await travel(D+15*DAY+7300);await push();check('dopo 15 giorni la 100 sostituisce la 10',await pool(hi)&&!await pool(lo));
+ await travel(D+(G-1)*DAY);await push();check('dopo 6 giorni c\'e ancora la 10',await pool(lo));
+ await travel(D+G*DAY+7300);await push();check('dopo 7 giorni la 100 sostituisce la 10',await pool(hi)&&!await pool(lo));
  let r=row(lo);check('la 10 e segnata come sostituita',(r.push_err||'').startsWith('replaced:')&&r.retry_next==null,JSON.stringify([r.status,r.push_err,r.retry_next]));
  const n=()=>(fs.readFileSync(dir+'/pusher.log','utf8').match(new RegExp('to be pushed: '+lo,'g'))||[]).length;let k=n();
  await rpc('generateblock',[mine,[]]);await push();await rpc('generateblock',[mine,[]]);await push();check('la 10 non viene piu rimandata',n()===k,`${n()-k} invii`);
@@ -47,19 +47,19 @@ let bad=0;const check=(n,ok,x='')=>{if(!ok)bad++;console.log(ok?'OK  ':'NO  ',n,
  check('conta 1 spedita, 0 perse',stats().sent===1&&stats().failed===0,JSON.stringify(stats()));
  }if(part==="a")return;
  // 2: executor spento 40 giorni
- D=T+DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+15*DAY);await travel(D+40*DAY);await push();
+ D=T+DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+G*DAY);await travel(D+40*DAY);await push();
  check('spento 40 giorni: riparte dalla 10',await pool(lo)&&!await pool(hi));
- await travel(T+14*DAY);await push();check('  14 giorni dopo ancora la 10',await pool(lo));
- await travel(T+DAY+3700);await push();check('  15 giorni dopo parte la 100',await pool(hi));await rpc('generatetoaddress',[1,mine]);await push();
+ await travel(T+(G-1)*DAY);await push();check('  6 giorni dopo ancora la 10',await pool(lo));
+ await travel(T+DAY+3700);await push();check('  7 giorni dopo parte la 100',await pool(hi));await rpc('generatetoaddress',[1,mine]);await push();
  // 3: la 10 passa subito
- D=T+DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+15*DAY);await travel(D+3700);await push();await rpc('generatetoaddress',[7,mine]);await push();
- await travel(D+16*DAY);await push();await push();check('la 10 confermata: la 100 non serve e si chiude',row(lo).confirmations>6&&row(hi).status===2,JSON.stringify([row(lo).confirmations,row(hi).status,row(hi).push_err]));
+ D=T+DAY;c=await coin();lo=await will(c,10,D);hi=await will(c,100,D+G*DAY);await travel(D+3700);await push();await rpc('generatetoaddress',[7,mine]);await push();
+ await travel(D+(G+1)*DAY);await push();await push();check('la 10 confermata: la 100 non serve e si chiude',row(lo).confirmations>6&&row(hi).status===2,JSON.stringify([row(lo).confirmations,row(hi).status,row(hi).push_err]));
  // 4: erede tolto, vecchie buste ancora qui
- D=T+5*DAY;c=await coin();const o1=await will(c,10,D,4),o2=await will(c,100,D+15*DAY,4),n1=await will(c,11,D-DAY,3),n2=await will(c,101,D+14*DAY,3);
+ D=T+5*DAY;c=await coin();const o1=await will(c,10,D,4),o2=await will(c,100,D+G*DAY,4),n1=await will(c,11,D-DAY,3),n2=await will(c,101,D+(G-1)*DAY,3);
  await travel(D-DAY+3700);await push();check('erede tolto: parte la nuova 11',await pool(n1));
  await travel(D+3700);await push();check('  la vecchia 10 non la sostituisce',await pool(n1)&&!await pool(o1));
- await travel(D+14*DAY+7300);await push();check('  la nuova 101 sostituisce la 11',await pool(n2)&&!await pool(n1));
- await travel(D+15*DAY+11000);await push();check('  la vecchia 100 non la sostituisce',await pool(n2)&&!await pool(o2));
+ await travel(D+(G-1)*DAY+7300);await push();check('  la nuova 101 sostituisce la 11',await pool(n2)&&!await pool(n1));
+ await travel(D+G*DAY+11000);await push();check('  la vecchia 100 non la sostituisce',await pool(n2)&&!await pool(o2));
  await rpc('generatetoaddress',[1,mine]);
  // 5: busta unica
  D=T+DAY;c=await coin();lo=await will(c,50,D);await travel(D+3700);await push();check('busta unica da 50: come prima',await pool(lo));

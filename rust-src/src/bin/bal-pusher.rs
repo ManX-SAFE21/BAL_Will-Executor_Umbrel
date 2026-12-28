@@ -234,7 +234,7 @@ fn update_tx(db: &Connection, sql: &str, params: &[&str]) {
 // ===== UMBREL fee levels =====
 // A wallet may leave several copies of the SAME will: same coins, same heirs,
 // each with a higher fee and a later locktime (e.g. 10 sat/vB on the delivery
-// date, 100 sat/vB fifteen days later). They replace one another in the
+// date, 100 sat/vB seven days later). They replace one another in the
 // mempool (RBF) and only one can ever be confirmed. The rules:
 //  - lower level first; the next one only after the time the wallet put
 //    between their locktimes, even when this executor was switched off and
