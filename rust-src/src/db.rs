@@ -143,6 +143,28 @@ pub fn get_all_addresses_by_xpub(db: &Connection, xpub: &str) -> Result<HashSet<
     Ok(addresses)
 }
 
+/// UMBREL fee levels: a wallet may sign several copies of the same will, each
+/// with a higher fee and a later locktime. `will_key` is the same for all of
+/// them (see `will_key` in bal-pusher.rs, which fills it); `first_try` is the
+/// chain time (median time) of the first broadcast attempt.
+pub fn add_fee_level_columns(db: &Connection) {
+    let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN will_key TEXT");
+    let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN first_try INTEGER");
+    let _ = db.execute("CREATE INDEX IF NOT EXISTS idx_tx_will_key ON tbl_tx(will_key);");
+}
+
+/// SQL giving one row per WILL (not per transaction) with the columns network,
+/// is_sent, is_waiting, fee: the fee levels of a will are one inheritance and
+/// can pay the executor only once. `waiting` is the condition of a waiting row.
+/// Rows without a will_key yet count on their own.
+pub fn wills_sql(waiting: &str) -> String {
+    format!(
+        "SELECT network, MAX(status = 1) AS is_sent, MAX(status = 0) AS is_open, \
+         MAX({waiting}) AS is_waiting, MAX(CAST(our_fees AS INTEGER)) AS fee \
+         FROM tbl_tx GROUP BY network, COALESCE(will_key, txid)"
+    )
+}
+
 pub fn create_database(db: &Connection) {
     info!("database sanity check");
     let _ = db.execute("CREATE TABLE IF NOT EXISTS tbl_tx      (txid PRIMARY KEY, date_creation TIMESTAMP DEFAULT CURRENT_TIMESTAMP, date_update TIMESTAMP DEFAULT CURRENT_TIMESTAMP, wtxid, ntxid, tx, locktime integer, network, network_fees, reqid, our_fees, our_address, status integer DEFAULT 0);");
@@ -155,6 +177,7 @@ pub fn create_database(db: &Connection) {
     // rejected broadcasts and earliest time of the next attempt, unix seconds.
     let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN retry_since INTEGER");
     let _ = db.execute("ALTER TABLE tbl_tx ADD COLUMN retry_next INTEGER");
+    add_fee_level_columns(db);
 
     let _ = db.execute("CREATE TABLE IF NOT EXISTS tbl_inp(id, txid, in_txid, in_vout);");
     let _ = db.execute("CREATE UNIQUE INDEX ON tbl_inp(txid,in_txid,in_vout);");

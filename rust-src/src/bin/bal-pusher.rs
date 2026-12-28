@@ -18,7 +18,7 @@ use std::str;
 use std::{thread, time::Duration};
 use zmq::{Context, Socket};
 
-use bal_server::db::open_db;
+use bal_server::db::{add_fee_level_columns, open_db, wills_sql};
 use bal_server::validation::is_valid_welist_url;
 use base64::{Engine as _, engine::general_purpose};
 use reqwest::Client as rClient;
@@ -230,6 +230,172 @@ fn update_tx(db: &Connection, sql: &str, params: &[&str]) {
     }
 }
 // ===== end UMBREL retry =====
+
+// ===== UMBREL fee levels =====
+// A wallet may leave several copies of the SAME will: same coins, same heirs,
+// each with a higher fee and a later locktime (e.g. 10 sat/vB on the delivery
+// date, 100 sat/vB fifteen days later). They replace one another in the
+// mempool (RBF) and only one can ever be confirmed. The rules:
+//  - lower level first; the next one only after the time the wallet put
+//    between their locktimes, even when this executor was switched off and
+//    finds them all due together;
+//  - a level replaced by a later one is not a rejection: it is not sent again
+//    while the later one is in the mempool;
+//  - the dashboard counts them as one will.
+// Copies for other heirs or other coins have another key and never wait for
+// each other. Nothing here depends on how many levels there are or their fees.
+
+/// push_err prefix of a level that another level of the same will replaced.
+const REPLACED: &str = "replaced: ";
+/// Longest wait between two levels, whatever their locktimes say.
+const MAX_LEVEL_WAIT: i64 = 30 * 86_400;
+/// Confirmations after which the other levels of a will are closed.
+const LEVEL_FINAL_CONFIRMATIONS: i64 = 6;
+
+/// The identity of a will: its coins and who it pays, whatever the amounts,
+/// the fee and the locktime. None if the transaction cannot be read.
+fn will_key(tx_hex: &str) -> Option<String> {
+    use bitcoin::hashes::{Hash, sha256};
+    let tx: bitcoin::Transaction = bitcoin::consensus::encode::deserialize_hex(tx_hex).ok()?;
+    let mut inputs: Vec<String> = tx.input.iter().map(|i| i.previous_output.to_string()).collect();
+    let mut outputs: Vec<String> = tx
+        .output
+        .iter()
+        .map(|o| hex::encode(o.script_pubkey.as_bytes()))
+        .collect();
+    inputs.sort();
+    outputs.sort();
+    let text = format!("{}|{}", inputs.join(","), outputs.join(","));
+    Some(sha256::Hash::hash(text.as_bytes()).to_string())
+}
+
+/// Give a key to the transactions received since the last block.
+fn fill_will_keys(db: &Connection) {
+    let mut rows: Vec<(String, String)> = Vec::new();
+    if let Ok(mut st) =
+        db.prepare("SELECT txid, tx FROM tbl_tx WHERE will_key IS NULL AND tx IS NOT NULL AND tx != ''")
+    {
+        while let Ok(sqlite::State::Row) = st.next() {
+            if let (Ok(txid), Ok(tx)) = (st.read::<String, _>(0), st.read::<String, _>(1)) {
+                rows.push((txid, tx));
+            }
+        }
+    }
+    if rows.is_empty() {
+        return;
+    }
+    let _ = db.execute("BEGIN");
+    for (txid, tx) in &rows {
+        let key = will_key(tx).unwrap_or_else(|| txid.clone());
+        update_tx(db, "UPDATE tbl_tx SET will_key = ? WHERE txid = ?", &[&key, txid]);
+    }
+    let _ = db.execute("COMMIT");
+    // Already attempted before this column existed.
+    let _ = db.execute(
+        "UPDATE tbl_tx SET first_try = COALESCE(retry_since, CAST(strftime('%s', date_update) AS INTEGER)) \
+         WHERE first_try IS NULL AND (status = 1 OR retry_since IS NOT NULL)",
+    );
+}
+
+/// One fee level of a will, among those already due.
+#[derive(Debug, Clone)]
+struct Level {
+    txid: String,
+    locktime: i64,
+    status: i64,
+    confirmations: i64,
+    first_try: Option<i64>,
+}
+
+/// What to do now with a due level.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LevelStep {
+    Send,
+    /// Not its turn: a lower level has not had its time yet, or a later one
+    /// is in the mempool. Left as it is.
+    Wait,
+    /// Another level of this will is confirmed: close it.
+    Close,
+}
+
+/// Seconds between two locktimes (both dates or both block heights).
+fn level_gap(earlier: i64, later: i64) -> i64 {
+    if (earlier < LOCKTIME_THRESHOLD) != (later < LOCKTIME_THRESHOLD) {
+        return 0;
+    }
+    let unit = if later < LOCKTIME_THRESHOLD { 600 } else { 1 };
+    ((later - earlier) * unit).clamp(0, MAX_LEVEL_WAIT)
+}
+
+fn level_step(txid: &str, locktime: i64, will: &[Level], chain_time: i64) -> LevelStep {
+    let others = || will.iter().filter(|l| l.txid != txid);
+    if others().any(|l| l.status == 1 && l.confirmations >= LEVEL_FINAL_CONFIRMATIONS) {
+        return LevelStep::Close;
+    }
+    for l in others() {
+        if l.status == 1 && (l.confirmations > 0 || l.locktime > locktime) {
+            return LevelStep::Wait;
+        }
+        // status 2 (invalid, coins spent) never holds the next level back.
+        if l.status != 2 && l.locktime < locktime {
+            match l.first_try {
+                Some(t) if chain_time >= t + level_gap(l.locktime, locktime) => {}
+                _ => return LevelStep::Wait,
+            }
+        }
+    }
+    LevelStep::Send
+}
+
+/// The due levels of every will that still has something waiting.
+fn load_levels(db: &Connection, network: &str, height: i64, chain_time: i64) -> HashMap<String, Vec<Level>> {
+    let mut wills: HashMap<String, Vec<Level>> = HashMap::new();
+    let sql = "SELECT will_key, txid, locktime, status, confirmations, first_try FROM tbl_tx \
+               WHERE network = ?1 AND will_key IS NOT NULL AND tx IS NOT NULL AND tx != '' \
+               AND (locktime < ?2 OR locktime > ?3 AND locktime < ?4) \
+               AND will_key IN (SELECT will_key FROM tbl_tx WHERE network = ?1 AND status = 0)";
+    let mut st = match db.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            error!("cannot read the fee levels: {}", e);
+            return wills;
+        }
+    };
+    let _ = st.bind((1, network));
+    let _ = st.bind((2, height));
+    let _ = st.bind((3, LOCKTIME_THRESHOLD));
+    let _ = st.bind((4, chain_time));
+    while let Ok(sqlite::State::Row) = st.next() {
+        if let (Ok(key), Ok(txid)) = (st.read::<String, _>(0), st.read::<String, _>(1)) {
+            wills.entry(key).or_default().push(Level {
+                txid,
+                locktime: st.read::<i64, _>(2).unwrap_or(0),
+                status: st.read::<i64, _>(3).unwrap_or(0),
+                confirmations: st.read::<i64, _>(4).unwrap_or(0),
+                first_try: st.read::<Option<i64>, _>(5).ok().flatten(),
+            });
+        }
+    }
+    wills
+}
+
+/// Later levels of the same will that were broadcast.
+fn later_levels_sent(db: &Connection, txid: &str) -> Vec<String> {
+    let mut found = Vec::new();
+    if let Ok(mut st) = db.prepare(
+        "SELECT l.txid FROM tbl_tx t JOIN tbl_tx l ON l.will_key = t.will_key AND l.network = t.network \
+         WHERE t.txid = ? AND l.locktime > t.locktime AND l.status = 1",
+    ) {
+        let _ = st.bind((1, txid));
+        while let Ok(sqlite::State::Row) = st.next() {
+            if let Ok(t) = st.read::<String, _>(0) {
+                found.push(t);
+            }
+        }
+    }
+    found
+}
+// ===== end UMBREL fee levels =====
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct MyConfig {
@@ -452,13 +618,23 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
             };
             info!("db open {}", &cfg.db_file);
             ensure_retry_columns(&db);
+            add_fee_level_columns(&db);
+            fill_will_keys(&db);
+            let mut levels = load_levels(
+                &db,
+                &network_params.db_field,
+                bcinfo.blocks as i64,
+                average_time as i64,
+            );
+            let mut first_tries: Vec<String> = Vec::new();
+            let mut closed_txs: Vec<String> = Vec::new();
             let now = unix_now();
 
             // UMBREL: guard `AND tx IS NOT NULL AND tx != ''`. A row with no raw
             // tx can never be broadcast, and upstream reads `tx` with the panicking
             // `row.read::<&str>` — a NULL/empty value (e.g. a leftover placeholder
             // row with locktime=0, which is always "mature") crash-loops the pusher.
-            let sqlquery = "SELECT  * FROM tbl_tx WHERE network = :network AND status = :status AND tx IS NOT NULL AND tx != '' AND (retry_next IS NULL OR retry_next <= :now) AND ( locktime < :bestblock_height  OR locktime > :locktime_threshold AND locktime < :bestblock_time);";
+            let sqlquery = "SELECT  * FROM tbl_tx WHERE network = :network AND status = :status AND tx IS NOT NULL AND tx != '' AND (retry_next IS NULL OR retry_next <= :now) AND ( locktime < :bestblock_height  OR locktime > :locktime_threshold AND locktime < :bestblock_time) ORDER BY locktime;";
             let query_tx = match db.prepare(sqlquery) {
                 Ok(q) => q.into_iter(),
                 Err(e) => {
@@ -503,10 +679,26 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                 let tx = row.read::<&str, _>("tx");
                 let txid = row.read::<&str, _>("txid");
                 let locktime = row.read::<i64, _>("locktime");
+                let key = row.read::<Option<&str>, _>("will_key").unwrap_or(txid).to_string();
+                if let Some(will) = levels.get(&key) {
+                    match level_step(txid, locktime, will, average_time as i64) {
+                        LevelStep::Send => {}
+                        LevelStep::Wait => {
+                            debug!("tx {}: another fee level of this will goes first", txid);
+                            continue;
+                        }
+                        LevelStep::Close => {
+                            closed_txs.push(txid.to_string());
+                            continue;
+                        }
+                    }
+                }
                 info!("to be pushed: {}: {}", txid, locktime);
+                let mut new_status = 0;
                 match send_tx(&rpc, tx) {
                     Ok(o) => {
                         info!("tx: {} pusshata PUSHED\n{}", txid, o);
+                        new_status = 1;
                         pushed_txs.push(txid.to_string());
                     }
                     Err(err) => {
@@ -515,6 +707,7 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                         match decide_push_outcome(&err_text, state) {
                             PushOutcome::Sent => {
                                 info!("tx {} already known to the node: {}", txid, err_text);
+                                new_status = 1;
                                 pushed_txs.push(txid.to_string());
                             }
                             PushOutcome::Retry => {
@@ -525,6 +718,7 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                                 retry_txs.insert(txid.to_string(), err_text);
                             }
                             PushOutcome::Invalid => {
+                                new_status = 2;
                                 warn!(
                                     "tx {} is invalid and can never be confirmed: {} — not sent again",
                                     txid, err_text
@@ -535,14 +729,38 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                                 );
                             }
                             PushOutcome::Final => {
+                                new_status = 2;
                                 warn!("Error: {}\n{}", err_text, txid);
                                 invalid_txs.insert(txid.to_string(), err_text);
                             }
                         }
                     }
                 };
+                first_tries.push(txid.to_string());
+                if let Some(me) = levels
+                    .get_mut(&key)
+                    .and_then(|will| will.iter_mut().find(|l| l.txid == txid))
+                {
+                    me.status = new_status;
+                    me.first_try.get_or_insert(average_time as i64);
+                }
             }
 
+            for txid in &first_tries {
+                let sql = format!(
+                    "UPDATE tbl_tx SET first_try = COALESCE(first_try, {}) WHERE txid = ?",
+                    average_time as i64
+                );
+                update_tx(&db, &sql, &[txid]);
+            }
+            for txid in &closed_txs {
+                info!("tx {} closed: another fee level of this will is confirmed", txid);
+                update_tx(
+                    &db,
+                    "UPDATE tbl_tx SET status = 2, push_err = ?, retry_next = NULL WHERE txid = ?",
+                    &[&format!("{REPLACED}another fee level of this will was confirmed"), txid],
+                );
+            }
             for txid in &pushed_txs {
                 // retry_since is kept until the tx confirms: if it keeps
                 // falling out of the mempool, the backoff keeps growing.
@@ -630,6 +848,23 @@ async fn main_result(cfg: &MyConfig, network_params: &NetworkParams) -> Result<(
                             // not beaten: back to waiting, sent again at the
                             // next block. Only spent coins mean done elsewhere.
                             match inputs_state(&rpc, raw_tx) {
+                                // Replaced by a later fee level of the same
+                                // will: expected, nothing to send again. (Not
+                                // get_mempool_entry: this client library cannot
+                                // read the reply of recent Bitcoin Core versions.)
+                                InputsState::AllUnspent
+                                    if later_levels_sent(&db, txid_str).iter().any(|t| {
+                                        t.parse::<bitcoin::Txid>()
+                                            .is_ok_and(|t| rpc.get_raw_transaction_info(&t, None).is_ok())
+                                    }) =>
+                                {
+                                    info!("tx {} replaced by a later fee level", txid_str);
+                                    update_tx(
+                                        &db,
+                                        "UPDATE tbl_tx SET status = 0, confirmations = 0, push_err = ?, retry_since = NULL, retry_next = NULL WHERE txid = ?",
+                                        &[&format!("{REPLACED}a later fee level of this will was sent"), txid_str],
+                                    );
+                                }
                                 InputsState::AllUnspent => {
                                     warn!(
                                         "tx {} dropped from the mempool, inputs unspent: sending it again",
@@ -695,21 +930,24 @@ async fn calculate_stats(db: &Connection, chain: String) -> Result<(), reqwest::
     if let Err(err) = db.execute(&sql) {
         error!("error deleting from tbl_stats where chain:{chain} error: {err}");
     }
+    // One row per will: its fee levels are one inheritance, paid once.
+    let wills = wills_sql("status = 0");
     let sql = format!(
-        "INSERT INTO tbl_stats (
+        "WITH w AS ({wills})
+INSERT INTO tbl_stats (
   report_date, chain, totals, waiting, sent, failed,
   waiting_profit, sent_profit, missed_profit, unique_inputs
 )
 VALUES (
   CURRENT_TIMESTAMP,
   '{chain}',
-  (SELECT COUNT(*) FROM tbl_tx WHERE network = '{chain}'),
-  (SELECT COUNT(*) FROM tbl_tx WHERE status = 0 AND network = '{chain}'),
-  (SELECT COUNT(*) FROM tbl_tx WHERE status = 1 AND network = '{chain}'),
-  (SELECT COUNT(*) FROM tbl_tx WHERE status = 2 AND network = '{chain}'),
-  (SELECT IFNULL(SUM(our_fees),0) FROM tbl_tx WHERE status = 0 AND network = '{chain}'),
-  (SELECT IFNULL(SUM(our_fees),0) FROM tbl_tx WHERE status = 1 AND network = '{chain}'),
-  (SELECT IFNULL(SUM(our_fees),0) FROM tbl_tx WHERE status = 2 AND network = '{chain}'),
+  (SELECT COUNT(*) FROM w WHERE network = '{chain}'),
+  (SELECT COUNT(*) FROM w WHERE NOT is_sent AND is_waiting AND network = '{chain}'),
+  (SELECT COUNT(*) FROM w WHERE is_sent AND network = '{chain}'),
+  (SELECT COUNT(*) FROM w WHERE NOT is_sent AND NOT is_open AND network = '{chain}'),
+  (SELECT IFNULL(SUM(fee),0) FROM w WHERE NOT is_sent AND is_waiting AND network = '{chain}'),
+  (SELECT IFNULL(SUM(fee),0) FROM w WHERE is_sent AND network = '{chain}'),
+  (SELECT IFNULL(SUM(fee),0) FROM w WHERE NOT is_sent AND NOT is_open AND network = '{chain}'),
   (SELECT COUNT(DISTINCT tbl_inp.in_txid)
      FROM tbl_inp
      JOIN tbl_tx ON tbl_inp.txid = tbl_tx.txid
@@ -1138,6 +1376,132 @@ mod retry_tests {
     #[test]
     fn unknown_coins_never_give_up() {
         assert_eq!(decide_push_outcome("anything", InputsState::Unknown), PushOutcome::Retry);
+    }
+}
+
+#[cfg(test)]
+mod fee_level_tests {
+    use super::*;
+
+    const DAY: i64 = 86_400;
+    const D: i64 = 1_800_000_000; // delivery date
+
+    fn level(txid: &str, locktime: i64, status: i64, first_try: Option<i64>) -> Level {
+        Level { txid: txid.into(), locktime, status, confirmations: 0, first_try }
+    }
+
+    /// 1 input, P2WPKH-like outputs; `amount` stands for the fee.
+    fn tx_hex(vout: u32, scripts: &[u8], amount: u64, locktime: u32) -> String {
+        use bitcoin::{Amount, OutPoint, ScriptBuf, Sequence, Transaction, TxIn, TxOut, Txid, Witness};
+        use bitcoin::{absolute::LockTime, hashes::Hash, transaction::Version};
+        bitcoin::consensus::encode::serialize_hex(&Transaction {
+            version: Version::TWO,
+            lock_time: LockTime::from_consensus(locktime),
+            input: vec![TxIn {
+                previous_output: OutPoint::new(Txid::all_zeros(), vout),
+                script_sig: ScriptBuf::new(),
+                sequence: Sequence::ENABLE_RBF_NO_LOCKTIME,
+                witness: Witness::new(),
+            }],
+            output: scripts
+                .iter()
+                .map(|b| TxOut {
+                    value: Amount::from_sat(amount),
+                    script_pubkey: ScriptBuf::from_bytes(vec![0, 1, *b]),
+                })
+                .collect(),
+        })
+    }
+
+    #[test]
+    fn same_will_same_key() {
+        let low = will_key(&tx_hex(0, &[1, 2], 90_000, D as u32)).unwrap();
+        // Another fee, another date, outputs in another order: same will.
+        assert_eq!(will_key(&tx_hex(0, &[2, 1], 80_000, (D + 15 * DAY) as u32)), Some(low.clone()));
+        // An heir removed, or another coin: another will.
+        assert_ne!(will_key(&tx_hex(0, &[1], 90_000, D as u32)), Some(low.clone()));
+        assert_ne!(will_key(&tx_hex(1, &[1, 2], 90_000, D as u32)), Some(low));
+        assert_eq!(will_key("zz"), None);
+    }
+
+    #[test]
+    fn second_level_waits_for_its_date_even_after_a_long_absence() {
+        // Back online 40 days late: both due, never tried.
+        let now = D + 40 * DAY;
+        let mut will = vec![level("low", D, 0, None), level("high", D + 15 * DAY, 0, None)];
+        assert_eq!(level_step("low", D, &will, now), LevelStep::Send);
+        assert_eq!(level_step("high", D + 15 * DAY, &will, now), LevelStep::Wait);
+        will[0].status = 1;
+        will[0].first_try = Some(now);
+        assert_eq!(level_step("high", D + 15 * DAY, &will, now + 15 * DAY - 1), LevelStep::Wait);
+        assert_eq!(level_step("high", D + 15 * DAY, &will, now + 15 * DAY), LevelStep::Send);
+        // Same when the first level was refused by the node.
+        will[0].status = 0;
+        assert_eq!(level_step("high", D + 15 * DAY, &will, now + 15 * DAY), LevelStep::Send);
+    }
+
+    #[test]
+    fn an_invalid_level_does_not_hold_the_next() {
+        let will = vec![level("low", D, 2, None), level("high", D + 15 * DAY, 0, None)];
+        assert_eq!(level_step("high", D + 15 * DAY, &will, D + 16 * DAY), LevelStep::Send);
+    }
+
+    #[test]
+    fn replaced_level_rests_while_the_later_one_is_in_the_mempool() {
+        let mut will = vec![level("low", D, 0, Some(D)), level("high", D + 15 * DAY, 1, Some(D + 15 * DAY))];
+        assert_eq!(level_step("low", D, &will, D + 16 * DAY), LevelStep::Wait);
+        // The later one fell out of the mempool: both are sent again.
+        will[1].status = 0;
+        assert_eq!(level_step("low", D, &will, D + 30 * DAY), LevelStep::Send);
+        // Confirmed: wait for a safe depth (reorg), then close.
+        will[1].status = 1;
+        will[1].confirmations = 1;
+        assert_eq!(level_step("low", D, &will, D + 30 * DAY), LevelStep::Wait);
+        will[1].confirmations = 6;
+        assert_eq!(level_step("low", D, &will, D + 30 * DAY), LevelStep::Close);
+    }
+
+    #[test]
+    fn single_and_equal_date_copies_as_before() {
+        assert_eq!(level_step("a", D, &[level("a", D, 0, None)], D + 1), LevelStep::Send);
+        let twins = [level("a", D, 1, Some(D)), level("b", D, 0, None)];
+        assert_eq!(level_step("b", D, &twins, D + 1), LevelStep::Send);
+    }
+
+    #[test]
+    fn gap_in_blocks_and_capped() {
+        assert_eq!(level_gap(900_000, 900_144), DAY);
+        assert_eq!(level_gap(D, D + 400 * DAY), MAX_LEVEL_WAIT);
+        assert_eq!(level_gap(900_000, D), 0);
+    }
+
+    #[tokio::test]
+    async fn stats_count_a_will_once() {
+        let db = sqlite::open(":memory:").unwrap();
+        bal_server::db::create_database(&db);
+        let (low, high) = (tx_hex(0, &[1, 2], 9, D as u32), tx_hex(0, &[1, 2], 8, (D + 15 * DAY) as u32));
+        let other = tx_hex(7, &[3], 9, D as u32);
+        for (txid, tx, lock) in [("low", &low, D), ("high", &high, D + 15 * DAY), ("other", &other, D)] {
+            db.execute(format!(
+                "INSERT INTO tbl_tx(txid, tx, locktime, network, our_fees, status) VALUES ('{txid}', '{tx}', {lock}, 'regtest', '1000', 0)"
+            )).unwrap();
+        }
+        fill_will_keys(&db);
+        let read = |db: &Connection| {
+            let mut s = db.prepare("SELECT totals, waiting, sent, failed, waiting_profit, sent_profit, missed_profit FROM tbl_stats").unwrap();
+            assert_eq!(s.next().unwrap(), sqlite::State::Row);
+            (0..7).map(|i| s.read::<i64, _>(i).unwrap()).collect::<Vec<_>>()
+        };
+        calculate_stats(&db, "regtest".into()).await.unwrap();
+        assert_eq!(read(&db), [2, 2, 0, 0, 2000, 0, 0]);
+        db.execute("UPDATE tbl_tx SET status = 1 WHERE txid = 'low'").unwrap();
+        calculate_stats(&db, "regtest".into()).await.unwrap();
+        assert_eq!(read(&db), [2, 1, 1, 0, 1000, 1000, 0]);
+        db.execute("UPDATE tbl_tx SET status = 2 WHERE txid != 'other'").unwrap();
+        calculate_stats(&db, "regtest".into()).await.unwrap();
+        assert_eq!(read(&db), [2, 1, 0, 1, 1000, 0, 1000]);
+        // Only the levels of wills still open are loaded, and only the due ones.
+        assert_eq!(load_levels(&db, "regtest", 100, D + DAY).len(), 1);
     }
 }
 

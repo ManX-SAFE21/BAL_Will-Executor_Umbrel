@@ -3,6 +3,22 @@
 All notable changes to this Umbrel app package are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## Unreleased
+
+- **Fee levels.** A wallet may leave several copies of the same will (same coins, same heirs), each
+  with a higher fee and a later locktime, e.g. 10 sat/vB on the delivery date and 100 sat/vB fifteen
+  days later. The executor now treats them as one inheritance:
+  - lower level first, the next one only after the time between their locktimes, also when the
+    executor was off and finds them all due together (it used to send them all at once, so the heirs
+    paid the highest fee);
+  - a level replaced by a later one is left alone while the later one is in the mempool (it used to
+    be sent again at every block), and closed after 6 confirmations;
+  - statistics count one will and one fee, not one per copy.
+  - Any number of levels and any fee. Wills with a single copy behave as before.
+  - New columns `will_key` and `first_try` (added at startup). API: `/txlist` returns `level`,
+    `levels`, `replaced`. Dashboard: NOT NEEDED state.
+  - Tested on regtest (Bitcoin Core 32.1) with `scripts/lab/fee-levels.js`.
+
 ## [Unreleased]
 
 ### Fixed

@@ -107,6 +107,13 @@ pub struct TxListEntry {
     /// UMBREL retry: status 2 because the transaction is invalid by consensus
     /// (push_err starts with "rejected:"); never sent again.
     pub rejected: bool,
+    /// UMBREL fee levels: which copy of the will this is, and how many the
+    /// will has (1 of 1 for a will with a single fee).
+    pub level: i64,
+    pub levels: i64,
+    /// UMBREL fee levels: not broadcast because another level of the same
+    /// will is in the mempool or confirmed.
+    pub replaced: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -290,7 +297,12 @@ async fn txlist(req: HttpRequest) -> impl Responder {
     let select_sql = format!(
         "SELECT txid, network, our_fees, our_address, status, locktime, date_creation, confirmations, \
          (status = 0 AND push_err IS NOT NULL AND push_err != '') AS retrying, \
-         (status = 2 AND push_err LIKE 'rejected:%') AS rejected \
+         (status = 2 AND push_err LIKE 'rejected:%') AS rejected, \
+         1 + (SELECT COUNT(*) FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key AND s.network = tbl_tx.network \
+              AND s.locktime < tbl_tx.locktime) AS level, \
+         MAX(1, (SELECT COUNT(*) FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key AND s.network = tbl_tx.network)) AS levels, \
+         (status != 1 AND EXISTS (SELECT 1 FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key \
+              AND s.network = tbl_tx.network AND s.status = 1)) AS replaced \
          FROM tbl_tx WHERE {} ORDER BY {} {} LIMIT ? OFFSET ?",
         where_sql, order_expr, dir
     );
@@ -315,6 +327,9 @@ async fn txlist(req: HttpRequest) -> impl Responder {
                 confirmations: stmt.read::<i64, _>("confirmations").unwrap_or(0),
                 retrying: stmt.read::<i64, _>("retrying").unwrap_or(0) != 0,
                 rejected: stmt.read::<i64, _>("rejected").unwrap_or(0) != 0,
+                level: stmt.read::<i64, _>("level").unwrap_or(1),
+                levels: stmt.read::<i64, _>("levels").unwrap_or(1),
+                replaced: stmt.read::<i64, _>("replaced").unwrap_or(0) != 0,
             });
         }
     }
@@ -581,15 +596,21 @@ fn mime_for_format(fmt: &str) -> &'static str {
 }
 
 // Recompute per-network tbl_stats from tbl_tx (used after a merge/restore).
-const RECOMPUTE_STATS_SQL: &str = "INSERT INTO tbl_stats(report_date, chain, totals, waiting, sent, failed, waiting_profit, sent_profit, missed_profit, unique_inputs) \
+// One row per will, as in the pusher: see db::wills_sql.
+fn recompute_stats_sql() -> String {
+    let wills = crate::db::wills_sql(
+        "status = 0 AND (locktime < 500000000 OR locktime > CAST(strftime('%s','now') AS INTEGER))",
+    );
+    format!("WITH w AS ({wills}) INSERT INTO tbl_stats(report_date, chain, totals, waiting, sent, failed, waiting_profit, sent_profit, missed_profit, unique_inputs) \
 SELECT CURRENT_TIMESTAMP, network, COUNT(*), \
-SUM(CASE WHEN status=0 AND (locktime < 500000000 OR locktime > CAST(strftime('%s','now') AS INTEGER)) THEN 1 ELSE 0 END), \
-SUM(CASE WHEN status=1 THEN 1 ELSE 0 END), \
-SUM(CASE WHEN status=2 THEN 1 ELSE 0 END), \
-COALESCE(SUM(CASE WHEN status=0 AND (locktime < 500000000 OR locktime > CAST(strftime('%s','now') AS INTEGER)) THEN CAST(our_fees AS INTEGER) ELSE 0 END), 0), \
-COALESCE(SUM(CASE WHEN status=1 THEN CAST(our_fees AS INTEGER) ELSE 0 END), 0), \
-COALESCE(SUM(CASE WHEN status=2 THEN CAST(our_fees AS INTEGER) ELSE 0 END), 0), 0 \
-FROM tbl_tx GROUP BY network";
+SUM(CASE WHEN NOT is_sent AND is_waiting THEN 1 ELSE 0 END), \
+SUM(CASE WHEN is_sent THEN 1 ELSE 0 END), \
+SUM(CASE WHEN NOT is_sent AND NOT is_open THEN 1 ELSE 0 END), \
+COALESCE(SUM(CASE WHEN NOT is_sent AND is_waiting THEN fee ELSE 0 END), 0), \
+COALESCE(SUM(CASE WHEN is_sent THEN fee ELSE 0 END), 0), \
+COALESCE(SUM(CASE WHEN NOT is_sent AND NOT is_open THEN fee ELSE 0 END), 0), 0 \
+FROM w GROUP BY network")
+}
 
 /// Merge all rows from a server-local SQLite file at `src` into the live db
 /// (INSERT OR IGNORE, then recompute stats). Shared by /merge and /restore.
@@ -724,7 +745,7 @@ fn merge_from_db(src: &str) -> HttpResponse {
     if let Err(e) = db.execute("DELETE FROM tbl_stats") {
         return fail(&db, "clear-stats", e.to_string());
     }
-    if let Err(e) = db.execute(RECOMPUTE_STATS_SQL) {
+    if let Err(e) = db.execute(recompute_stats_sql()) {
         return fail(&db, "recompute-stats", e.to_string());
     }
 
@@ -1289,6 +1310,15 @@ mod backup_tests {
         assert_eq!(st.read::<i64, _>(1).unwrap(), 0);
         assert_eq!(st.read::<Option<i64>, _>(2).unwrap(), None);
         assert_eq!(st.read::<Option<i64>, _>(3).unwrap(), None);
+        // The rebuilt stats count the fee levels of a will once.
+        db.execute("INSERT INTO tbl_tx(txid, tx, locktime, network, our_fees, status, will_key) VALUES \
+                    ('b1', '02', 900000, 'bitcoin', '500', 1, 'k'), ('b2', '02', 902160, 'bitcoin', '500', 0, 'k')")
+            .unwrap();
+        db.execute(recompute_stats_sql()).unwrap();
+        let mut ss = db.prepare("SELECT totals, waiting, sent, failed, waiting_profit, sent_profit FROM tbl_stats").unwrap();
+        assert_eq!(ss.next().unwrap(), State::Row);
+        let got: Vec<i64> = (0..6).map(|i| ss.read::<i64, _>(i).unwrap()).collect();
+        assert_eq!(got, [2, 1, 1, 0, 1000, 500]);
         // A table the backup does not have is an error, not an empty merge.
         assert!(merge_sql(&db, "tbl_nope").is_err());
     }

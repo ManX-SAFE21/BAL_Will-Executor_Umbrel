@@ -1075,6 +1075,7 @@
           <span class="item"><span class="status-badge mempool"><span class="dot"></span>IN MEMPOOL</span> <span class="desc">broadcast, not yet confirmed</span></span>
           <span class="item"><span class="status-badge confirmed"><span class="dot"></span>CONFIRMED</span> <span class="desc">confirmed on-chain</span></span>
           <span class="item"><span class="status-badge elsewhere"><span class="dot"></span>DONE ELSEWHERE</span> <span class="desc">completed by another executor</span></span>
+          <span class="item"><span class="status-badge elsewhere"><span class="dot"></span>NOT NEEDED</span> <span class="desc">another fee level of the same will was sent</span></span>
           <span class="item"><span class="status-badge failed"><span class="dot"></span>REJECTED</span> <span class="desc">invalid transaction (e.g. bad signature): can never be confirmed, not sent again</span></span>
         </div>
 
@@ -1335,6 +1336,10 @@ function formatSats(sats) {
 function resolveState(tx) {
   const st = parseInt(tx.status, 10);
   const c  = parseInt(tx.confirmations, 10);
+  // UMBREL fee levels: another copy of the same will is in the mempool or confirmed.
+  if (st !== 1 && (tx.replaced === true || (tx.push_err && tx.push_err.indexOf('replaced:') === 0)))
+    return { ord: 3, cls: 'elsewhere', label: 'NOT NEEDED',
+      title: 'Another fee level of this same will was sent. Only one of them can be confirmed.' };
   // UMBREL retry: status 0 with a rejection reason = due, but the last
   // broadcast was refused (e.g. fee too low for a full mempool); the pusher
   // sends it again at every new block. The detail view shows the reason.
