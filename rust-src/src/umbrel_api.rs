@@ -216,6 +216,24 @@ async fn stats(path: web::Path<String>) -> impl Responder {
     HttpResponse::Ok().json(out)
 }
 
+/// SQL count of the lower (or higher) fee levels of the row in `tbl_tx`.
+///
+/// An UPDATE of a will has the same coins and heirs as the version it replaces,
+/// so `will_key` alone does not tell the two apart. Fee levels are delivered
+/// together, and the later one pays more: same coins, so less to the outputs.
+fn other_levels_sql(higher: bool) -> String {
+    let (when, paid) = if higher { (">", "<") } else { ("<", ">") };
+    let out = |t: &str| format!("(SELECT SUM(CAST(o.amount AS INTEGER)) FROM tbl_out o WHERE o.txid = {t}.txid)");
+    format!(
+        "(SELECT COUNT(*) FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key AND s.network = tbl_tx.network \
+          AND s.locktime {when} tbl_tx.locktime \
+          AND ABS(strftime('%s', s.date_creation) - strftime('%s', tbl_tx.date_creation)) <= 600 \
+          AND {} {paid} {})",
+        out("s"),
+        out("tbl_tx")
+    )
+}
+
 // ---------------------------------------------------------------------------
 // GET /txlist?network=&show_failed=&search=&limit=&offset=&sort=&dir=
 // Paginated / searchable / sortable transaction list. Fully parameterized;
@@ -298,13 +316,12 @@ async fn txlist(req: HttpRequest) -> impl Responder {
         "SELECT txid, network, our_fees, our_address, status, locktime, date_creation, confirmations, \
          (status = 0 AND push_err IS NOT NULL AND push_err != '') AS retrying, \
          (status = 2 AND push_err LIKE 'rejected:%') AS rejected, \
-         1 + (SELECT COUNT(*) FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key AND s.network = tbl_tx.network \
-              AND s.locktime < tbl_tx.locktime) AS level, \
-         MAX(1, (SELECT COUNT(*) FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key AND s.network = tbl_tx.network)) AS levels, \
+         1 + {} AS level, \
+         1 + {} + {} AS levels, \
          (status != 1 AND EXISTS (SELECT 1 FROM tbl_tx s WHERE s.will_key = tbl_tx.will_key \
               AND s.network = tbl_tx.network AND s.status = 1)) AS replaced \
          FROM tbl_tx WHERE {} ORDER BY {} {} LIMIT ? OFFSET ?",
-        where_sql, order_expr, dir
+        other_levels_sql(false), other_levels_sql(false), other_levels_sql(true), where_sql, order_expr, dir
     );
     let mut txs: Vec<TxListEntry> = Vec::new();
     if let Ok(mut stmt) = db.prepare(&select_sql) {
@@ -1319,6 +1336,29 @@ mod backup_tests {
         assert_eq!(ss.next().unwrap(), State::Row);
         let got: Vec<i64> = (0..6).map(|i| ss.read::<i64, _>(i).unwrap()).collect();
         assert_eq!(got, [2, 1, 1, 0, 1000, 500]);
+        // Levels: b1/b2 came together and b2 pays more. b3 is an older version
+        // (same fee, another day), b4 one sent a minute apart with the same fee.
+        db.execute("UPDATE tbl_tx SET date_creation = '2026-12-28 10:00:00' WHERE will_key = 'k'; \
+                    INSERT INTO tbl_tx(txid, tx, locktime, network, our_fees, status, will_key, date_creation) VALUES \
+                    ('b3', '02', 900144, 'bitcoin', '500', 0, 'k', '2026-10-01 10:00:00'), \
+                    ('b4', '02', 899856, 'bitcoin', '500', 0, 'k', '2026-12-28 10:01:00'); \
+                    INSERT INTO tbl_out(txid, vout, amount) VALUES ('b1', 0, 9000), ('b1', 1, 900), \
+                    ('b2', 0, 8000), ('b2', 1, 900), ('b3', 0, 9900), ('b4', 0, 9900)")
+            .unwrap();
+        let level = |txid: &str| {
+            let sql = format!(
+                "SELECT 1 + {}, 1 + {} + {} FROM tbl_tx WHERE txid = '{txid}'",
+                other_levels_sql(false),
+                other_levels_sql(false),
+                other_levels_sql(true)
+            );
+            let mut st = db.prepare(sql).unwrap();
+            assert_eq!(st.next().unwrap(), State::Row);
+            (st.read::<i64, _>(0).unwrap(), st.read::<i64, _>(1).unwrap())
+        };
+        assert_eq!(level("b1"), (1, 2));
+        assert_eq!(level("b3"), (1, 1));
+        assert_eq!(level("aa"), (1, 1));
         // A table the backup does not have is an error, not an empty merge.
         assert!(merge_sql(&db, "tbl_nope").is_err());
     }

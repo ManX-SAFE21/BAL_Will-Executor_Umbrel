@@ -3,6 +3,11 @@
 All notable changes to this Umbrel app package are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.3.2-umbrel.15
+
+- Fix: updates of a will (same fee, new date) were shown as fee levels, e.g. "3/10". Only copies
+  delivered together with a rising fee are numbered now. Display only: sending is unchanged.
+
 ## 0.3.2-umbrel.14
 
 - Dashboard: REJECTED is centred under the two columns of states.
