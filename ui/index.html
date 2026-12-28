@@ -487,14 +487,14 @@
     .status-badge.st-failed .dot { background: #FF4455; }
     @keyframes pulse-state { 50% { opacity: .35; } }
 
-    .tx-legend { display: grid; grid-template-columns: max-content 1fr max-content 1fr; gap: 12px 18px; align-items: center; margin-bottom: 18px;
+    .tx-legend { display: grid; grid-template-columns: 150px 1fr 150px 1fr; gap: 12px 14px; align-items: center; margin-bottom: 18px;
       padding: 14px 16px; background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius); }
     .tx-legend-title { grid-column: 1 / -1; font-size: 10px; font-weight: 600; text-transform: uppercase;
       letter-spacing: 0.1em; color: var(--text-muted); margin-bottom: 2px; }
     .tx-legend .item { display: contents; font-size: 11px; }
     .tx-legend .item .status-badge { justify-self: start; }
     .tx-legend .desc { color: var(--text-muted); font-size: 13px; }
-    @media (max-width: 860px) { .tx-legend { grid-template-columns: max-content 1fr; } }
+    @media (max-width: 860px) { .tx-legend { grid-template-columns: 150px 1fr; } }
 
     .tx-toolbar { display: grid; grid-template-columns: 1fr auto auto auto; gap: 12px; align-items: end; margin-bottom: 16px; }
     .tx-toolbar .field { min-width: 0; }
@@ -1087,13 +1087,13 @@
 
         <div class="tx-legend">
           <div class="tx-legend-title">Transaction states</div>
-          <span class="item" title="Locktime not reached yet: not broadcast."><span class="status-badge st-waiting" data-state="1"><span class="dot"></span>WAITING</span><span class="desc">Delivery date not reached yet</span></span>
-          <span class="item" title="Broadcast, not yet confirmed."><span class="status-badge st-mempool" data-state="2"><span class="dot"></span>IN MEMPOOL</span><span class="desc">Sent, waiting for the first confirmation</span></span>
-          <span class="item" title="Confirmed on-chain."><span class="status-badge st-confirmed" data-state="3"><span class="dot"></span>CONFIRMED</span><span class="desc">Done: the heirs received the funds</span></span>
-          <span class="item" title="For example the fee is too low at the moment. Sent again at every block for a day, then hourly, then daily."><span class="status-badge st-retrying" data-state="4"><span class="dot"></span>RETRYING</span><span class="desc">Refused for now, it will be sent again</span></span>
-          <span class="item" title="A will can have two copies with a different fee. Only one of them can be confirmed."><span class="status-badge st-unneeded" data-state="5"><span class="dot"></span>NOT NEEDED</span><span class="desc">The other copy (1/2, 2/2) was sent</span></span>
+          <span class="item" title="Locktime not reached yet: not broadcast."><span class="status-badge st-waiting" data-state="1"><span class="dot"></span>WAITING</span><span class="desc">Date not reached yet</span></span>
+          <span class="item" title="Broadcast, not yet confirmed."><span class="status-badge st-mempool" data-state="2"><span class="dot"></span>IN MEMPOOL</span><span class="desc">Sent, not confirmed yet</span></span>
+          <span class="item" title="Confirmed on-chain."><span class="status-badge st-confirmed" data-state="3"><span class="dot"></span>CONFIRMED</span><span class="desc">The heirs received the funds</span></span>
+          <span class="item" title="For example the fee is too low at the moment. Sent again at every block for a day, then hourly, then daily."><span class="status-badge st-retrying" data-state="4"><span class="dot"></span>RETRYING</span><span class="desc">Refused, will be sent again</span></span>
+          <span class="item" title="A will can have two copies with a different fee. Only one of them can be confirmed."><span class="status-badge st-unneeded" data-state="5"><span class="dot"></span>NOT NEEDED</span><span class="desc">The other copy was sent</span></span>
           <span class="item" title="Our copy did not go through because the coins were already spent."><span class="status-badge st-elsewhere" data-state="6"><span class="dot"></span>DONE ELSEWHERE</span><span class="desc">Completed by another executor</span></span>
-          <span class="item" title="For example a bad signature: it can never be confirmed."><span class="status-badge st-failed" data-state="7"><span class="dot"></span>REJECTED</span><span class="desc">Invalid transaction, never sent again</span></span>
+          <span class="item" title="For example a bad signature: it can never be confirmed."><span class="status-badge st-failed" data-state="7"><span class="dot"></span>REJECTED</span><span class="desc">Invalid, never sent again</span></span>
         </div>
 
         <div class="net-indicator">Network <span class="net-name">—</span></div>
