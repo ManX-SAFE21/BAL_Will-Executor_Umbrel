@@ -3,6 +3,10 @@
 All notable changes to this Umbrel app package are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.3.2-umbrel.14
+
+- Dashboard: REJECTED is centred under the two columns of states.
+
 ## 0.3.2-umbrel.13
 
 - Dashboard: the two columns of states are aligned, shorter texts.
