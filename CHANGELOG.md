@@ -3,6 +3,10 @@
 All notable changes to this Umbrel app package are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.3.2-umbrel.12
+
+- Dashboard: the list of states is in two columns (one on small screens).
+
 ## 0.3.2-umbrel.11
 
 - Dashboard: a different colour and a fixed number (1-7) for each transaction state, listed in the
