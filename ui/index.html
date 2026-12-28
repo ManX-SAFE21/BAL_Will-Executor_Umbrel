@@ -470,6 +470,22 @@
     /* ---- Transactions: unified State badge + toolbar + pager ---- */
     .status-badge.elsewhere  { background: var(--neutral-dim); color: var(--neutral); }
     .status-badge.elsewhere .dot { background: var(--neutral); }
+    /* One colour per transaction state (legend, list, detail, search). */
+    .status-badge.st-waiting { background: rgba(90,169,255,.15); color: #5AA9FF; }
+    .status-badge.st-waiting .dot { background: #5AA9FF; animation: pulse-state 1.8s infinite; }
+    .status-badge.st-mempool { background: rgba(255,212,59,.15); color: #FFD43B; }
+    .status-badge.st-mempool .dot { background: #FFD43B; animation: pulse-state 1.8s infinite; }
+    .status-badge.st-confirmed { background: rgba(61,220,132,.15); color: #3DDC84; }
+    .status-badge.st-confirmed .dot { background: #3DDC84; }
+    .status-badge.st-retrying { background: rgba(255,138,31,.15); color: #FF8A1F; }
+    .status-badge.st-retrying .dot { background: #FF8A1F; animation: pulse-state 1.8s infinite; }
+    .status-badge.st-unneeded { background: rgba(169,180,196,.15); color: #A9B4C4; }
+    .status-badge.st-unneeded .dot { background: #A9B4C4; }
+    .status-badge.st-elsewhere { background: rgba(183,148,255,.15); color: #B794FF; }
+    .status-badge.st-elsewhere .dot { background: #B794FF; }
+    .status-badge.st-failed { background: rgba(255,68,85,.15); color: #FF4455; }
+    .status-badge.st-failed .dot { background: #FF4455; }
+    @keyframes pulse-state { 50% { opacity: .35; } }
 
     .tx-legend { display: grid; grid-template-columns: max-content 1fr; gap: 10px 18px; align-items: center; margin-bottom: 18px;
       padding: 14px 16px; background: var(--surface2); border: 1px solid var(--border); border-radius: var(--radius); }
@@ -1070,13 +1086,13 @@
 
         <div class="tx-legend">
           <div class="tx-legend-title">Transaction states</div>
-          <span class="item" title="Locktime not reached yet: not broadcast."><span class="status-badge waiting"><span class="dot"></span>WAITING</span><span class="desc">Delivery date not reached yet</span></span>
-          <span class="item" title="Broadcast, not yet confirmed."><span class="status-badge mempool"><span class="dot"></span>IN MEMPOOL</span><span class="desc">Sent, waiting for the first confirmation</span></span>
-          <span class="item" title="Confirmed on-chain."><span class="status-badge confirmed"><span class="dot"></span>CONFIRMED</span><span class="desc">Done: the heirs received the funds</span></span>
-          <span class="item" title="For example the fee is too low at the moment. Sent again at every block for a day, then hourly, then daily."><span class="status-badge waiting"><span class="dot"></span>RETRYING</span><span class="desc">Refused for now, it will be sent again</span></span>
-          <span class="item" title="A will can have two copies with a different fee. Only one of them can be confirmed."><span class="status-badge elsewhere"><span class="dot"></span>NOT NEEDED</span><span class="desc">The other copy (1/2 or 2/2) was sent instead</span></span>
-          <span class="item" title="Our copy did not go through because the coins were already spent."><span class="status-badge elsewhere"><span class="dot"></span>DONE ELSEWHERE</span><span class="desc">Completed by another executor</span></span>
-          <span class="item" title="For example a bad signature: it can never be confirmed."><span class="status-badge failed"><span class="dot"></span>REJECTED</span><span class="desc">Invalid transaction, never sent again</span></span>
+          <span class="item" title="Locktime not reached yet: not broadcast."><span class="status-badge st-waiting"><span class="dot"></span>WAITING</span><span class="desc">Delivery date not reached yet</span></span>
+          <span class="item" title="Broadcast, not yet confirmed."><span class="status-badge st-mempool"><span class="dot"></span>IN MEMPOOL</span><span class="desc">Sent, waiting for the first confirmation</span></span>
+          <span class="item" title="Confirmed on-chain."><span class="status-badge st-confirmed"><span class="dot"></span>CONFIRMED</span><span class="desc">Done: the heirs received the funds</span></span>
+          <span class="item" title="For example the fee is too low at the moment. Sent again at every block for a day, then hourly, then daily."><span class="status-badge st-retrying"><span class="dot"></span>RETRYING</span><span class="desc">Refused for now, it will be sent again</span></span>
+          <span class="item" title="A will can have two copies with a different fee. Only one of them can be confirmed."><span class="status-badge st-unneeded"><span class="dot"></span>NOT NEEDED</span><span class="desc">The other copy (1/2 or 2/2) was sent instead</span></span>
+          <span class="item" title="Our copy did not go through because the coins were already spent."><span class="status-badge st-elsewhere"><span class="dot"></span>DONE ELSEWHERE</span><span class="desc">Completed by another executor</span></span>
+          <span class="item" title="For example a bad signature: it can never be confirmed."><span class="status-badge st-failed"><span class="dot"></span>REJECTED</span><span class="desc">Invalid transaction, never sent again</span></span>
         </div>
 
         <div class="net-indicator">Network <span class="net-name">—</span></div>
@@ -1338,13 +1354,13 @@ function resolveState(tx) {
   const c  = parseInt(tx.confirmations, 10);
   // UMBREL fee levels: another copy of the same will is in the mempool or confirmed.
   if (st !== 1 && (tx.replaced === true || (tx.push_err && tx.push_err.indexOf('replaced:') === 0)))
-    return { ord: 3, cls: 'elsewhere', label: 'NOT NEEDED',
+    return { ord: 3, cls: 'unneeded', label: 'NOT NEEDED',
       title: 'Another fee level of this same will was sent. Only one of them can be confirmed.' };
   // UMBREL retry: status 0 with a rejection reason = due, but the last
   // broadcast was refused (e.g. fee too low for a full mempool); the pusher
   // sends it again at every new block. The detail view shows the reason.
   if (st === 0 && (tx.retrying === true || (tx.push_err && tx.push_err !== '')))
-    return { ord: 0, cls: 'waiting', label: 'RETRYING',
+    return { ord: 0, cls: 'retrying', label: 'RETRYING',
       title: 'Due, but the last broadcast was rejected — sent again at every block for a day, then hourly, then daily. See details for the reason.' };
   if (st === 0) return { ord: 0, cls: 'waiting', label: 'WAITING',
     title: 'Locktime not reached yet — not broadcast' };
@@ -1370,7 +1386,7 @@ function levelTag(tx) {
 function stateBadge(tx) {
   const s = resolveState(tx);
   const t = s.title.replace(/"/g, '&quot;');
-  return '<span class="status-badge ' + s.cls + '" title="' + t + '"><span class="dot"></span>' + s.label + '</span>';
+  return '<span class="status-badge st-' + s.cls + '" title="' + t + '"><span class="dot"></span>' + s.label + '</span>';
 }
 
 /* ---- Utility: short txid with ellipsis ---- */

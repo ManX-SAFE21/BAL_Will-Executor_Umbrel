@@ -3,6 +3,10 @@
 All notable changes to this Umbrel app package are documented here.
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.3.2-umbrel.11
+
+- Dashboard: a different colour for each transaction state.
+
 ## 0.3.2-umbrel.10
 
 - **Fee levels.** A wallet may leave several copies of the same will (same coins, same heirs), each
